@@ -61,7 +61,7 @@ class WorkflowContract(unittest.TestCase):
 
     def test_permissions_are_minimal(self):
         document = workflow()
-        self.assertEqual(document["permissions"], {"contents": "read"})
+        self.assertEqual(document["permissions"], {"contents": "read", "packages": "read"})
         writers = [name for name, job in document["jobs"].items() if job.get("permissions", {}).get("contents") == "write"]
         self.assertEqual(writers, ["merge"])
 
@@ -69,7 +69,7 @@ class WorkflowContract(unittest.TestCase):
         # A caller grants contents: write as the merge job's ceiling; a job without its own permissions would inherit it.
         for name, job in workflow()["jobs"].items():
             if name != "merge":
-                self.assertEqual(job.get("permissions"), {"contents": "read"}, name)
+                self.assertEqual(job.get("permissions"), {"contents": "read", "packages": "read"}, name)
 
     def test_every_job_runs_on_the_callers_runner(self):
         # A called workflow's jobs bill the caller, so a private caller must be able to keep every job off hosted runners.

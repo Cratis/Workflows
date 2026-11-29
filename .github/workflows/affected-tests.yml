@@ -94,6 +94,7 @@ on:
 
 permissions:
   contents: read
+  packages: read
 
 # A pull request run is superseded by the next push to it. A merge-time run is never cancelled, and a pending one may be
 # replaced by a newer one: every merge-time run rebuilds all the maps for the newest commit, so a replaced run loses nothing.
@@ -114,6 +115,7 @@ jobs:
     timeout-minutes: 30
     permissions:
       contents: read
+      packages: read
     outputs:
       mode: ${{ steps.mode.outputs.mode }}
       run-tests: ${{ steps.select.outputs.run-tests }}
@@ -220,6 +222,7 @@ jobs:
     timeout-minutes: 120
     permissions:
       contents: read
+      packages: read
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -307,6 +310,7 @@ jobs:
     timeout-minutes: ${{ inputs.merge-timeout-minutes }}
     permissions:
       contents: write
+      packages: read
     steps:
       # The token is kept: the write-back step pushes the maps with it.
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -414,6 +418,7 @@ jobs:
     timeout-minutes: 5
     permissions:
       contents: read
+      packages: read
     steps:
       - name: Check every job
         env:
