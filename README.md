@@ -836,11 +836,13 @@ on:
   workflow_dispatch:
 permissions:
   contents: read
+  packages: read
 jobs:
   affected-tests:
     uses: Cratis/Workflows/.github/workflows/affected-tests.yml@main
     permissions:
       contents: write # the merge-time run commits the coverage maps
+      packages: read # the jobs restore Cratis packages from GitHub Packages
     with:
       cli-version: 3.150.0
       level: project
