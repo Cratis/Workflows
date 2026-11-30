@@ -9,6 +9,9 @@ inputs:
   version:
     description: Exact Cratis.Cli version to install, for example 3.150.0. A range or 'latest' is rejected on purpose.
     required: true
+  sdk-version:
+    description: Exact installed .NET SDK version from the setup-dotnet dotnet-version output.
+    required: true
 
 outputs:
   path:
@@ -23,10 +26,15 @@ runs:
       shell: bash
       env:
         CLI_VERSION: ${{ inputs.version }}
+        SDK_VERSION: ${{ inputs.sdk-version }}
       run: | # zizmor: ignore[github-env] PATH receives only the fresh runner-private tool directory after verification
         set -euo pipefail
         if [[ ! "$CLI_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
           echo "::error title=affected-cli::version must be an exact version such as 3.150.0, got '$CLI_VERSION'"
+          exit 1
+        fi
+        if [[ ! "${SDK_VERSION:-}" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z]+([.-][0-9A-Za-z]+)*)?$ ]]; then
+          echo "::error title=affected-cli::sdk-version must be an exact installed .NET SDK version from setup-dotnet"
           exit 1
         fi
 
@@ -38,7 +46,9 @@ runs:
             exit 1
             ;;
         esac
+        cd -- "$runner_temp"
         install_dir=$(mktemp -d "$runner_temp/cratis-cli.XXXXXX")
+        cd -- "$install_dir"
         tool_path="$install_dir/tool"
         export DOTNET_CLI_HOME="$install_dir/home"
         export DOTNET_CLI_UI_LANGUAGE=en
@@ -48,14 +58,8 @@ runs:
         export NUGET_SCRATCH="$install_dir/scratch"
         unset NUGET_FALLBACK_PACKAGES
 
-        # Carry only the resolved SDK version into the install directory, not the caller's configuration.
-        if ! sdk_version=$(cd -- "$workspace" && dotnet --version) ||
-          [[ ! "$sdk_version" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z]+([.-][0-9A-Za-z]+)*)?$ ]]; then
-          echo "::error title=affected-cli::could not resolve the provisioned .NET SDK version"
-          exit 1
-        fi
-        cd -- "$install_dir"
-        printf '{"sdk":{"version":"%s","rollForward":"disable","allowPrerelease":true}}\n' "$sdk_version" > global.json
+        # Use the provisioned SDK without consulting the checkout or the runner's parent configuration.
+        printf '{"sdk":{"version":"%s","rollForward":"disable","allowPrerelease":true}}\n' "$SDK_VERSION" > global.json
 
         cat > NuGet.Config <<'XML'
         <configuration>

@@ -164,6 +164,7 @@ jobs:
           persist-credentials: false
 
       - uses: actions/setup-dotnet@a98b56852c35b8e3190ac28c8c2271da59106c68 # v6.0.0
+        id: setup-dotnet
         env:
           DOTNET_INSTALL_DIR: ${{ runner.temp }}/dotnet
         with:
@@ -174,6 +175,7 @@ jobs:
         id: cli
         with:
           version: ${{ inputs.cli-version }}
+          sdk-version: ${{ steps.setup-dotnet.outputs.dotnet-version }}
 
       - name: Select the affected test projects
         id: select
@@ -255,6 +257,7 @@ jobs:
           persist-credentials: false
 
       - uses: actions/setup-dotnet@a98b56852c35b8e3190ac28c8c2271da59106c68 # v6.0.0
+        id: setup-dotnet
         env:
           DOTNET_INSTALL_DIR: ${{ runner.temp }}/dotnet
         with:
@@ -265,6 +268,7 @@ jobs:
         id: cli
         with:
           version: ${{ inputs.cli-version }}
+          sdk-version: ${{ steps.setup-dotnet.outputs.dotnet-version }}
 
       - uses: ./.cratis-workflows/.github/actions/dotnet-cache # zizmor: ignore[self-repository] a different repository, checked out at the trusted ref
 
@@ -355,6 +359,7 @@ jobs:
           persist-credentials: false
 
       - uses: actions/setup-dotnet@a98b56852c35b8e3190ac28c8c2271da59106c68 # v6.0.0
+        id: setup-dotnet
         env:
           DOTNET_INSTALL_DIR: ${{ runner.temp }}/dotnet
         with:
@@ -364,6 +369,7 @@ jobs:
       - uses: ./.cratis-workflows/.github/actions/affected-cli # zizmor: ignore[self-repository] a different repository, checked out at the trusted ref
         with:
           version: ${{ inputs.cli-version }}
+          sdk-version: ${{ steps.setup-dotnet.outputs.dotnet-version }}
 
       # Merge-time runs may save the NuGet cache; pull request runs only restore it.
       - uses: ./.cratis-workflows/.github/actions/dotnet-cache # zizmor: ignore[self-repository] a different repository, checked out at the trusted ref

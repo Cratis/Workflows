@@ -121,6 +121,17 @@ class WorkflowContract(unittest.TestCase):
             if step.get("uses", "").startswith("actions/setup-dotnet@"):
                 self.assertEqual(step["env"]["DOTNET_INSTALL_DIR"], "${{ runner.temp }}/dotnet", name)
 
+    def test_each_cli_install_uses_its_jobs_provisioned_sdk(self):
+        jobs = workflow()["jobs"]
+        for name in ("detect", "test", "merge"):
+            with self.subTest(job=name):
+                steps = jobs[name]["steps"]
+                setup = next(step for step in steps if step.get("uses", "").startswith("actions/setup-dotnet@"))
+                installer = next(step for step in steps if step.get("uses", "").endswith("/affected-cli"))
+                self.assertLess(steps.index(setup), steps.index(installer))
+                self.assertEqual(setup["with"]["global-json-file"], "${{ inputs.global-json-file }}")
+                self.assertEqual(installer["with"]["sdk-version"], f"${{{{ steps.{setup['id']}.outputs.dotnet-version }}}}")
+
     def test_no_inputs_are_interpolated_into_shell_scripts(self):
         for name, step in all_steps(workflow()):
             self.assertNotRegex(step.get("run", ""), r"\$\{\{\s*(inputs|github)\.", f"{name}: {step.get('name')}")
@@ -140,6 +151,7 @@ class ActionContract(unittest.TestCase):
     def test_requires_an_exact_version(self):
         action = yaml.safe_load(ACTION.read_text())
         self.assertTrue(action["inputs"]["version"]["required"])
+        self.assertTrue(action["inputs"]["sdk-version"]["required"])
         run = action["runs"]["steps"][0]["run"]
         self.assertIn("exact version", run)
         self.assertIn("--tool-path", run)
@@ -169,7 +181,7 @@ class Installer(unittest.TestCase):
             "sdk": {"version": "8.0.100", "rollForward": "latestPatch"},
         }))
         (self.workspace / "global.json").write_text(json.dumps({
-            "sdk": {"version": self.sdk_version, "rollForward": "latestPatch"},
+            "sdk": {"version": "9.0.100", "rollForward": "latestPatch"},
             "msbuild-sdks": {"Example.Sdk": "1.0.0"},
         }))
         (self.workspace / "NuGet.Config").write_text("not the installer configuration")
@@ -193,9 +205,7 @@ class Installer(unittest.TestCase):
             "    sys.exit('No SDK pin found')\n"
             "if sdk != os.environ['PROVISIONED_SDK']:\n"
             "    sys.exit(f'SDK {sdk} is not installed')\n"
-            "if args == ['--version']:\n"
-            "    print(sdk)\n"
-            "elif args[:2] == ['tool', 'install']:\n"
+            "if args[:2] == ['tool', 'install']:\n"
             "    tool = pathlib.Path(args[args.index('--tool-path') + 1])\n"
             "    tool.mkdir()\n"
             "    cli = tool / 'cratis'\n"
@@ -212,7 +222,7 @@ class Installer(unittest.TestCase):
             **os.environ, "PATH": str(self.bin) + os.pathsep + os.environ["PATH"],
             "GITHUB_WORKSPACE": str(self.workspace), "RUNNER_TEMP": str(self.runner),
             "CLI_VERSION": "3.150.0", "INSTALLED": "cratis.cli 3.150.0 cratis", "PROBE_EXIT": "0",
-            "PROVISIONED_SDK": self.sdk_version,
+            "PROVISIONED_SDK": self.sdk_version, "SDK_VERSION": self.sdk_version,
             "CALLS": str(self.root / "calls"), "PROBE_LOG": str(self.root / "probe"),
             "GITHUB_PATH": str(self.root / "path"), "GITHUB_OUTPUT": str(self.root / "output"),
             "NUGET_PACKAGES": str(self.workspace / "packages"),
@@ -227,7 +237,7 @@ class Installer(unittest.TestCase):
     def test_installs_only_from_the_pinned_source_and_exports_the_verified_tool(self):
         result = self.run_installer()
         self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
-        _, (cwd, install, caches), (list_cwd, tool_list, list_caches) = map(
+        (cwd, install, caches), (list_cwd, tool_list, list_caches) = map(
             json.loads, (self.root / "calls").read_text().splitlines())
         directory = Path(cwd)
         tool = directory / "tool"
@@ -249,16 +259,28 @@ class Installer(unittest.TestCase):
         self.assertEqual((self.root / "path").read_text(), f"{tool}\n")
         self.assertEqual((self.root / "output").read_text(), f"path={tool}\n")
 
-    def test_uses_the_provisioned_sdk_instead_of_the_runner_parent_pin(self):
-        result = self.run_installer()
-        self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
-        (resolution_cwd, resolution_args, _), (install_cwd, _, _), _ = map(
-            json.loads, (self.root / "calls").read_text().splitlines())
-        self.assertEqual((resolution_cwd, resolution_args), (str(self.workspace), ["--version"]))
-        generated = json.loads((Path(install_cwd) / "global.json").read_text())
-        self.assertEqual(generated, {"sdk": {
-            "version": self.sdk_version, "rollForward": "disable", "allowPrerelease": True,
-        }})
+    def test_pins_the_provisioned_sdk_and_never_runs_dotnet_from_the_checkout(self):
+        for version in (self.sdk_version, "10.0.100-preview.7.25380.108"):
+            with self.subTest(version=version):
+                calls = self.root / "calls"
+                calls.unlink(missing_ok=True)
+                result = self.run_installer(SDK_VERSION=version, PROVISIONED_SDK=version)
+                self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
+                directories = {Path(json.loads(line)[0]) for line in calls.read_text().splitlines()}
+                self.assertEqual(len(directories), 1)
+                directory = directories.pop()
+                self.assertEqual(directory.parent, self.runner)
+                generated = json.loads((directory / "global.json").read_text())
+                self.assertEqual(generated, {"sdk": {
+                    "version": version, "rollForward": "disable", "allowPrerelease": True,
+                }})
+
+    def test_rejects_invalid_sdk_versions_before_calling_dotnet(self):
+        for version in ("", "10.0.x", "10.0.103-", " 10.0.103", '10.0.103"\ninvalid'):
+            with self.subTest(version=version):
+                self.assertNotEqual(self.run_installer(SDK_VERSION=version).returncode, 0)
+                for path in ("calls", "probe", "path", "output"):
+                    self.assertFalse((self.root / path).exists())
 
     def test_rejects_a_different_package_or_version_before_probing(self):
         for installed in ("other.cli 3.150.0 cratis", "cratis.cli 3.150.1 cratis", "cratis.cli 3.150.0 other"):

@@ -790,7 +790,7 @@ the caller's even when the job never runs, but the pull request and nightly jobs
 | `level` | `test` | PR runs currently use project-level selection for both `test` and `project`. This can run more tests but needs no coverage maps. Merge and nightly modes still run everything. |
 | `configuration` | `Release` | Build configuration. |
 | `framework` | empty | Target framework, for test projects that have several. |
-| `global-json-file`, `dotnet-version` | `global.json`, empty | Where the SDK comes from; `dotnet-version` takes one extra SDK per line. `DOTNET_INSTALL_DIR` is set, so self-hosted runners work. |
+| `global-json-file`, `dotnet-version` | `global.json`, empty | The SDK configuration path (which may be nested) and any extra SDKs, one per line. `setup-dotnet` provisions the SDKs in the runner's temp directory and its version output pins the isolated CLI install. |
 | `node-version`, `prepare-command` | empty, empty | Installs Node.js and runs shell commands in the repository root before the build, for builds that embed generated assets or need a package source. `GITHUB_TOKEN` is set, and the commands may append to `GITHUB_ENV`. The command is the repository's own code, run on the checked out head. |
 | `base-ref` | pull request base | By default PR selection uses the event's base commit. Set this branch, with `mode: pr`, to trial selection from a push. If the base commit is unavailable, run all tests. |
 | `map-branch` | default branch | Branch the merge-time run pushes the maps to. Set it to a feature branch to trial a merge-time run without touching the default branch. |
@@ -834,13 +834,21 @@ jobs:
 ```
 
 The composite action `.github/actions/affected-cli` installs the exact CLI pin from NuGet.org in a fresh
-runner temp directory, separate from the checkout and build caches. Install it before repository preparation
-steps on an isolated, ephemeral runner. Workflows that call `cratis affected` directly can use it on its own:
+runner temp directory, separate from the checkout and build caches. Install it after `setup-dotnet` and before
+repository preparation steps on an isolated, ephemeral runner. Workflows that call `cratis affected` directly
+can pass the installed SDK version from `setup-dotnet`:
 
 ```yaml
+- uses: actions/setup-dotnet@a98b56852c35b8e3190ac28c8c2271da59106c68 # v6.0.0
+  id: setup-dotnet
+  env:
+    DOTNET_INSTALL_DIR: ${{ runner.temp }}/dotnet
+  with:
+    global-json-file: global.json
 - uses: Cratis/Workflows/.github/actions/affected-cli@main
   with:
     version: 3.150.0
+    sdk-version: ${{ steps.setup-dotnet.outputs.dotnet-version }}
 ```
 
 ### Where the maps live and how they are written
