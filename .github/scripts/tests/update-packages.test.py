@@ -71,13 +71,12 @@ with open(os.environ["COMMAND_LOG"], "a") as log:
     log.write(json.dumps([name, *args]) + "\n")
 if name == "git":
     forbidden = {"reset", "--amend", "--force", "--force-with-lease", "-f"}
-    if os.environ.get("PUBLICATION_MODE") != "direct":
-        forbidden.update({"rebase", "pull"})
+    forbidden.update({"rebase", "pull"})
     assert not forbidden.intersection(args), args
     if args[0] == "push":
         assert len(args) == 3 and args[1] == "origin", args
         if os.environ.get("PUBLICATION_MODE") == "direct":
-            assert args[2] == "HEAD", args
+            assert args[2] == f"{os.environ['CANDIDATE_COMMIT']}:refs/heads/main", args
         else:
             assert args[2].endswith(":refs/heads/automation/package-update-123-1"), args
             assert not args[2].startswith("+"), args
@@ -404,11 +403,47 @@ class UpdatePackagesTests(unittest.TestCase):
         self.assertEqual(self.git("rev-parse", "HEAD^"), self.base)
         self.assertFalse(self.pr.exists())
 
-    def test_direct_mode_retries_rejected_push_after_bundle_round_trip(self):
-        self.env.update(PUBLICATION_MODE="direct", REJECT_FIRST_PUSH="1")
+    def test_direct_mode_refuses_a_moved_tip_and_a_fresh_candidate_succeeds(self):
+        self.env.update(PUBLICATION_MODE="direct")
+        self.assertTrue(self.prepare(), self.last_result.stderr)
+        other = self.root / "other"
+        self.git("clone", str(self.remote), str(other), cwd=self.root)
+        self.git("-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
+                 "commit", "--allow-empty", "-m", "Advance target", cwd=other)
+        moved = self.git("rev-parse", "HEAD", cwd=other)
+        self.git("push", "origin", f"{moved}:refs/heads/main", cwd=other)
+        self.assertNotEqual(self.run_step(LEGACY), 0)
+        self.assertIn("fresh package update run", self.last_result.stdout)
+        self.assertFalse(any(c[1] == "push" for c in self.calls("git")))
+        self.assertEqual(self.git("ls-remote", "origin", "refs/heads/main").split()[0], moved)
+
+        # Build a new candidate in a fresh checkout without reusing the stale artifact.
+        self.repo.rename(self.root / "stale-publisher")
+        (self.root / "package-candidate").rename(self.root / "stale-candidate")
+        self.repo = other
+        self.base = moved
+        del self.update_repo
         self.assertTrue(self.pipeline(), self.last_result.stderr)
-        self.assertEqual(len([c for c in self.calls("git") if c[1] == "push"]), 2)
-        self.assertIn(["git", "pull", "--rebase", "origin", "main"], self.calls("git"))
+        self.assertEqual(self.git("ls-remote", "origin", "refs/heads/main").split()[0], self.env["CANDIDATE_COMMIT"])
+        self.assertEqual(self.git("rev-parse", "HEAD^"), moved)
+
+    def test_direct_mode_does_not_retry_a_rejected_push(self):
+        self.env.update(PUBLICATION_MODE="direct", REJECT_FIRST_PUSH="1")
+        self.assertFalse(self.pipeline())
+        self.assertEqual(len([c for c in self.calls("git") if c[1] == "push"]), 1)
+        self.assertEqual(self.git("ls-remote", "origin", "refs/heads/main").split()[0], self.base)
+
+    def test_concurrency_spans_only_publication_and_uses_stable_pr_identity(self):
+        workflow = yaml.safe_load(SOURCE)
+        self.assertNotIn("concurrency", workflow)
+        self.assertNotIn("concurrency", workflow["jobs"]["update"])
+        concurrency = workflow["jobs"]["publish"]["concurrency"]
+        self.assertEqual(concurrency, {
+            "group": "${{ inputs.publication-mode == 'pull-request' && "
+                     "format('cratis-package-publish-pr-{0}', github.repository) || "
+                     "format('cratis-package-publish-direct-{0}-{1}', github.run_id, github.run_attempt) }}",
+            "queue": "max",
+        })
 
     def export_to_fresh_checkout(self):
         self.assertTrue(self.prepare(), self.last_result.stderr)
@@ -1959,6 +1994,17 @@ class UpdatePackagesTests(unittest.TestCase):
                           self.last_result.stdout)
         fetched = [c[-1] for c in self.calls("git") if c[1] == "fetch" and "origin" in c]
         self.assertEqual(fetched, [f"refs/heads/automation/package-update-{n}-1" for n in (5, 6, 8, 9)])
+
+    def test_next_publication_reuses_the_first_visible_identical_candidate(self):
+        self.assertTrue(self.prepare())
+        self.assert_step_ok(PUBLISH)
+        self.open_pr(7, self.env["CANDIDATE_COMMIT"], run=123)
+        self.env.update(GITHUB_RUN_ID="124")
+        self.assert_step_ok(PUBLISH)
+        self.assertIn("already carries this exact package update", self.last_result.stdout)
+        self.assertEqual(self.remote_branches(), ["automation/package-update-123-1", "main"])
+        self.assertEqual(len([c for c in self.calls("git") if c[1] == "push"]), 1)
+        self.assertEqual(self.close_calls(), [])
 
     def test_pr_changed_after_lookup_is_left_open(self):
         self.assertTrue(self.prepare())

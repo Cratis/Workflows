@@ -2,10 +2,17 @@
 // Licensed under the MIT license. See LICENSE file in the project root for full license information.
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { compareVersions, decodeBranch, parseTitle, planActions, run } from '../close-superseded-bump-pulls.mjs';
+import { execFileSync } from 'node:child_process';
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { compareVersions, decodeBranch, deleteWithLease, parseTitle, planActions, run } from '../close-superseded-bump-pulls.mjs';
 
 const repository = 'Cratis/Studio';
 const options = { repository };
+const bot = { login: 'github-actions[bot]', id: 41898282 };
+const sha = 'a'.repeat(40);
+const movedSha = 'b'.repeat(40);
 const branch = 'align-versions/stage-4.1.0-scene-4.2.0-screenplay-4.3.0';
 function pull(number, title, overrides = {}) {
     return { number, title, state: 'open', created_at: `2026-10-${String(number).padStart(2, '0')}T00:00:00Z`,
@@ -16,21 +23,40 @@ const oldPull = () => pull(1, 'Bump Stage to 4.1.0');
 const newPull = () => pull(2, 'Bump Stage to 4.2.0');
 
 function fakeApi(pulls, failure) {
+    for (const item of pulls) {
+        item.head.sha ??= item.number === 1 ? sha : 'c'.repeat(40);
+        item.merged ??= false;
+        item.merged_at ??= null;
+    }
     const writes = [];
     const comments = new Map();
+    const events = new Map();
+    const refs = new Map(pulls.map(item => [item.head.ref, item.head.sha]));
     const check = method => { if (method === failure) throw new Error(`API failure: ${method}`); };
-    return { writes, comments,
-        async listPulls() { check('listPulls'); return pulls.filter(item => item.state === 'open'); },
+    return { writes, comments, refs, events,
+        async listPulls(state) { check('listPulls'); return structuredClone(pulls.filter(item => item.state === state)); },
+        async getPull(number) { check('getPull'); return structuredClone(pulls.find(item => item.number === number)); },
         async listComments(number) { check('listComments'); return comments.get(number) ?? []; },
+        async listEvents(number) { check('listEvents'); return events.get(number) ?? []; },
         async comment(number, body) {
-            check('comment'); writes.push(['comment', number, body]);
-            comments.set(number, [...(comments.get(number) ?? []), { body }]);
+            check('comment'); writes.push(['comment', number, body.split('\n')[0]]);
+            comments.set(number, [...(comments.get(number) ?? []), { body, user: bot, created_at: '2026-10-31T00:00:00Z' }]);
         },
         async close(number) {
             check('close'); writes.push(['close', number]);
-            pulls.find(item => item.number === number).state = 'closed';
+            const item = pulls.find(item => item.number === number);
+            item.state = 'closed';
+            item.closed_at = '2026-10-31T00:00:01Z';
+            events.set(number, [{ event: 'closed', actor: bot, created_at: item.closed_at }]);
         },
-        async deleteBranch(ref) { check('deleteBranch'); writes.push(['deleteBranch', ref]); },
+        async deleteBranch(ref, expected) {
+            check('deleteBranch');
+            if (!refs.has(ref)) return 'absent';
+            if (refs.get(ref) !== expected) return 'changed';
+            writes.push(['deleteBranch', ref]);
+            refs.delete(ref);
+            return 'deleted';
+        },
     };
 }
 
@@ -172,11 +198,93 @@ test('dry-run logs the plan and makes no writes', async () => {
 });
 
 test('every API failure propagates without continuing to later writes', async () => {
-    for (const failure of ['listPulls', 'listComments', 'comment', 'close', 'deleteBranch']) {
+    for (const failure of ['listPulls', 'listComments', 'getPull', 'comment', 'close', 'deleteBranch']) {
         const older = { ...oldPull(), head: { ref: 'align-versions/old', repo: { full_name: repository } } };
         const api = fakeApi([older, newPull()], failure);
         await assert.rejects(run({ api, ...options, log() {} }), new RegExp(`API failure: ${failure}`));
-        const count = { listPulls: 0, listComments: 0, comment: 0, close: 1, deleteBranch: 2 }[failure];
+        const count = { listPulls: 0, listComments: 0, getPull: 0, comment: 0, close: 1, deleteBranch: 2 }[failure];
         assert.equal(api.writes.length, count);
+    }
+});
+
+
+test('changed eligibility after the receipt prevents closing or deleting', async () => {
+    for (const change of [
+        older => { older.head.sha = movedSha; },
+        older => { older.labels.push({ name: 'keep-open' }); },
+        (_, newer) => { newer.state = 'closed'; },
+    ]) {
+        const older = oldPull();
+        const newer = newPull();
+        const api = fakeApi([older, newer]);
+        const comment = api.comment;
+        api.comment = async (...args) => { await comment(...args); change(older, newer); };
+        await run({ api, ...options, log() {} });
+        assert.deepEqual(api.writes, [['comment', 1, 'Superseded by #2']]);
+        assert.equal(older.state, 'open');
+        assert.equal(api.refs.get(older.head.ref), sha);
+    }
+});
+
+test('recovers only the exact head and replacement after a close interrupted before deletion', async () => {
+    for (const condition of ['unchanged', 'forged', 'reopened', 'reclosed', 'reused', 'reused-same-head', 'replacement', 'closed-by-other', 'ambiguous', 'unmarked']) {
+        const older = oldPull();
+        const newer = newPull();
+        const api = fakeApi([older, newer], 'deleteBranch');
+        await assert.rejects(run({ api, ...options, log() {} }), /API failure: deleteBranch/);
+        assert.equal(older.state, 'closed');
+        const [receipt] = api.comments.get(1);
+        switch (condition) {
+            case 'forged': api.comments.set(1, [{ ...receipt, user: { ...bot, id: 42 } }]); break;
+            case 'reopened': older.state = 'open'; break;
+            case 'reclosed': api.events.get(1).push({ event: 'reopened', created_at: '2026-10-31T00:00:02Z' }); break;
+            case 'reused': api.refs.set(older.head.ref, movedSha); break;
+            case 'reused-same-head':
+                api.events.get(1).push({ event: 'head_ref_deleted', created_at: '2026-10-31T00:00:02Z' });
+                break;
+            case 'replacement': newer.head.sha = movedSha; break;
+            case 'closed-by-other': api.events.get(1)[0].actor = { ...bot, id: 42 }; break;
+            case 'ambiguous': api.comments.set(1, [receipt, receipt]); break;
+            case 'unmarked': api.comments.delete(1); break;
+        }
+        api.deleteBranch = async (ref, expected) => {
+            if (!api.refs.has(ref)) return 'absent';
+            if (api.refs.get(ref) !== expected) return 'changed';
+            api.writes.push(['deleteBranch', ref]);
+            api.refs.delete(ref);
+            return 'deleted';
+        };
+        await run({ api, ...options, log() {} });
+        await run({ api, ...options, log() {} });
+        assert.deepEqual(api.writes, [['comment', 1, 'Superseded by #2'], ['close', 1],
+            ...(condition === 'unchanged' ? [['deleteBranch', older.head.ref]] : [])], condition);
+        assert.equal(api.refs.has(older.head.ref), condition !== 'unchanged', condition);
+    }
+});
+
+test('leased deletion preserves a branch advanced after inspection', () => {
+    const remote = mkdtempSync(join(tmpdir(), 'bump-receive-fixture-'));
+    try {
+        const git = (...args) => execFileSync('git', args, { cwd: remote, encoding: 'utf8' }).trim();
+        git('init', '--bare', '--template=');
+        git('config', 'user.name', 'Fixture');
+        git('config', 'user.email', 'fixture@example.invalid');
+        const tree = git('write-tree');
+        const old = git('commit-tree', tree, '-m', 'Old');
+        const next = git('commit-tree', tree, '-p', old, '-m', 'New');
+        const ref = 'refs/heads/align-versions/old';
+        git('update-ref', ref, old);
+        git('update-ref', 'refs/heads/align-versions/other', old);
+        git('update-ref', 'refs/heads/fixture-anchor', next);
+        git('config', 'core.hooksPath', remote);
+        writeFileSync(join(remote, 'pre-receive'), `#!/bin/sh\ngit update-ref ${ref} ${next} ${old}\n`, { mode: 0o755 });
+        assert.equal(deleteWithLease(remote, 'align-versions/old', old), 'changed');
+        assert.equal(git('rev-parse', ref), next);
+        rmSync(join(remote, 'pre-receive'));
+        assert.equal(deleteWithLease(remote, 'align-versions/old', next), 'deleted');
+        assert.equal(deleteWithLease(remote, 'align-versions/old', next), 'absent');
+        assert.equal(git('rev-parse', 'refs/heads/align-versions/other'), old);
+    } finally {
+        rmSync(remote, { recursive: true, force: true });
     }
 });

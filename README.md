@@ -239,9 +239,10 @@ one-day artifact carries the frozen commit as a Git bundle plus base, branch,
 publication options and PR text. After a successful update with changes, `publish`
 checks out the recorded base and verifies the artifact's metadata, parent, commit
 and tree before applying it. It runs only inline Git/gh publication logic, never
-repository scripts or package tooling. Direct mode still commits after builds and
-retries rejected pushes with its existing rebase loop; PR mode still freezes before
-builds and never rebases. The artifact name is stable within a workflow run, so
+repository scripts or package tooling. Direct mode freezes after builds and makes
+one non-force push of the validated commit. If the target branch moves or rejects
+the push, start a fresh update run so the new tip is built and validated. PR mode
+freezes before builds and serializes publication and reconciliation per repository. The artifact name is stable within a workflow run, so
 re-running only a failed publish job reuses the successful update's artifact; a
 rerun of update replaces it.
 
@@ -356,8 +357,7 @@ publication, atomic expected-absent reservation (including a same-base competing
 branch race), skipping or superseding the workflow's own open PRs (and leaving every
 other PR alone), skipped builds and publication when nothing changed, the SHA-pinned
 NuGet cache, API failure gates, default compatibility, stale bases, candidate drift,
-labels, and unrelated output exclusion without credentials, network, or running the
-legacy rebase loop. Structural tests verify Stage ownership, retained bootstrap and
+labels, and unrelated output exclusion without credentials or network. Structural tests verify Stage ownership, retained bootstrap and
 PR-template triggers, and that the effective changed-file set avoids organization-wide
 write triggers. CI supplies the PR base/pre-push SHA; local structural checks include
 staged, unstaged and untracked nonignored files against HEAD. They do not test live
