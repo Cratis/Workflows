@@ -113,8 +113,6 @@ stagger_pending=false
 # These update_repo failures stop the rollout rather than skipping one repository.
 ACTIONS_UNREADABLE=76
 PUSH_UNVERIFIED=77
-# A proposal mismatch is distinct from a failed or invalid inspection.
-PROPOSAL_MISMATCH=2
 
 failures_file=$(mktemp)
 
@@ -403,105 +401,41 @@ LABELS
   echo "  ✓ All four release-intent labels exist in $repo"
 }
 
-# An existing proposal branch is never overwritten. A deterministic alternate can
-# be recovered after creation if its exact base and tree are still the proposal's.
-create_proposal_ref() {
-  local repo="$1" branch="$2" sha="$3" response error status=0
+# Only a newly created fixed ref is eligible for a proposal in this run.
+open_bootstrap_pull_request() {
+  local repo="$1" base="$2" sha="$3" message="$4"
+  local branch="bootstrap/common-workflows" path response error pr number url
   error=$(mktemp)
-  if response=$(gh api -X POST "repos/Cratis/$repo/git/refs" \
+  if ! response=$(gh api -X POST "repos/Cratis/$repo/git/refs" \
     -f ref="refs/heads/$branch" -f sha="$sha" 2>"$error"); then
-    if [ "$(ref_commit "$branch" "$response")" != "$sha" ]; then
-      echo "  Proposal ref creation returned an unexpected identity."
-      status=1
+    if grep -q 'HTTP 422' "$error" && { grep -Fqi 'Reference already exists' "$error" ||
+      jq -e '.message == "Reference already exists" or any(.errors[]?; .resource == "Reference" and .code == "already_exists")' \
+        <<<"$response" >/dev/null 2>&1; }; then
+      echo "::error::Cratis/$repo already has a $branch proposal branch. Merge the proposal and remove its branch, or delete the branch, before the next rollout run."
+    else
+      echo "  Could not create the proposal branch."
     fi
-  elif grep -q 'HTTP 422' "$error" && { grep -Fqi 'Reference already exists' "$error" ||
-    jq -e '.message == "Reference already exists" or any(.errors[]?; .resource == "Reference" and .code == "already_exists")' \
-      <<<"$response" >/dev/null 2>&1; }; then
-    status=2
-  else
-    echo "  Could not create the proposal branch."
-    status=1
+    rm -f "$error"
+    return 1
   fi
   rm -f "$error"
-  return "$status"
-}
+  if [ "$(ref_commit "$branch" "$response")" != "$sha" ]; then
+    echo "  Proposal ref creation returned an unexpected identity."
+    return 1
+  fi
 
-proposal_pulls() {
-  gh api --method GET --paginate --slurp "repos/Cratis/$1/pulls" \
-    -f "head=Cratis:$2" -f state=open -f per_page=100 | jq -ce 'select(type == "array" and all(.[]; type == "array")) | flatten(1)'
-}
-
-proposal_matches() {
-  local repo="$1" branch="$2" base_sha="$3" tree="$4" response path details matches
-  path=$(branch_path "$branch") || return 1
-  response=$(gh api "repos/Cratis/$repo/git/ref/heads/$path") || return 1
-  proposal_tip=$(ref_commit "$branch" "$response") || return 1
-  details=$(gh api "repos/Cratis/$repo/git/commits/$proposal_tip") || return 1
-  matches=$(jq -esr --arg tip "$proposal_tip" --arg base "$base_sha" --arg tree "$tree" '
-    def oid: type == "string" and (length == 40 or length == 64) and test("^[0-9a-f]+$");
-    select(length == 1) | .[0]
-    | select(.sha == $tip and (.tree.sha | oid)
-      and (.parents | type == "array" and all(.[]; .sha | oid)))
-    | (.tree.sha == $tree and [.parents[].sha] == [$base]) | tostring' <<<"$details") || return 1
-  [ "$matches" = true ] || return "$PROPOSAL_MISMATCH"
-}
-
-proposal_pr() {
-  jq -e --arg repository "Cratis/$1" --arg base "$2" --arg branch "$3" --arg sha "$4" '
+  if ! path=$(branch_path "$branch") ||
+    ! response=$(gh api "repos/Cratis/$repo/git/ref/heads/$path") ||
+    [ "$(ref_commit "$branch" "$response")" != "$sha" ]; then
+    echo "::error::Could not verify the new proposal branch in Cratis/$repo; no pull request was created."
+    return 1
+  fi
+  pr=$(gh api -X POST "repos/Cratis/$repo/pulls" \
+    -f head="$branch" -f base="$base" -f title="$message" \
+    -f body="The default branch's rules require checks, so the bootstrap proposes its change as a pull request.") || return 1
+  if ! jq -e --arg repository "Cratis/$repo" --arg base "$base" --arg branch "$branch" --arg sha "$sha" '
     .state == "open" and .base.repo.full_name == $repository and .base.ref == $base and
-    .head.repo.full_name == $repository and .head.ref == $branch and .head.sha == $sha' <<<"$5" >/dev/null
-}
-
-open_bootstrap_pull_request() {
-  local repo="$1" base="$2" sha="$3" message="$4" base_sha="$5" tree="$6"
-  local branch="bootstrap/common-workflows" proposal_tip="$sha" prs pr="" status number url
-  pushed_sha=""
-  if create_proposal_ref "$repo" "$branch" "$sha"; then
-    :
-  else
-    status=$?
-    [ "$status" -eq 2 ] || return 1
-    if proposal_matches "$repo" "$branch" "$base_sha" "$tree"; then
-      prs=$(proposal_pulls "$repo" "$branch") || return 1
-      if [ "$(jq -r 'length' <<<"$prs")" -eq 1 ]; then
-        pr=$(jq -c '.[0]' <<<"$prs") || return 1
-        if ! proposal_pr "$repo" "$base" "$branch" "$proposal_tip" "$pr"; then pr=""; fi
-      fi
-    else
-      status=$?
-      if [ "$status" -ne "$PROPOSAL_MISMATCH" ]; then
-        echo "::error::Could not verify the existing proposal branch in Cratis/$repo; leaving it unchanged."
-        return 1
-      fi
-    fi
-    if [ -z "$pr" ]; then
-      branch="bootstrap/common-workflows-$base_sha-$tree"
-      proposal_tip="$sha"
-      if create_proposal_ref "$repo" "$branch" "$sha"; then
-        :
-      else
-        status=$?
-        if [ "$status" -ne 2 ] || ! proposal_matches "$repo" "$branch" "$base_sha" "$tree"; then
-          echo "  The alternate proposal branch could not be confirmed; leaving it unchanged."
-          return 1
-        fi
-      fi
-    fi
-  fi
-  if [ -z "$pr" ]; then
-    prs=$(proposal_pulls "$repo" "$branch") || return 1
-    case "$(jq -r 'length' <<<"$prs")" in
-      0)
-        proposal_matches "$repo" "$branch" "$base_sha" "$tree" || return 1
-        pr=$(gh api -X POST "repos/Cratis/$repo/pulls" \
-          -f head="$branch" -f base="$base" -f title="$message" \
-          -f body="The default branch's rules require checks, so the bootstrap proposes its change as a pull request.") || return 1
-        ;;
-      1) pr=$(jq -c '.[0]' <<<"$prs") || return 1 ;;
-      *) echo "  Multiple pull requests use the proposal branch; leaving them unchanged."; return 1 ;;
-    esac
-  fi
-  if ! proposal_pr "$repo" "$base" "$branch" "$proposal_tip" "$pr"; then
+    .head.repo.full_name == $repository and .head.ref == $branch and .head.sha == $sha' <<<"$pr" >/dev/null; then
     echo "  The pull request identity does not match the proposal; leaving it unchanged."
     return 1
   fi
@@ -917,7 +851,7 @@ update_repo() {
     fi
     if grep -qi 'HTTP 422' <<<"$push_api_error" \
       && grep -Eqi 'required status checks?|protected branch|Repository rule violations|ruleset' <<<"$push_api_error $push_msg"; then
-      open_bootstrap_pull_request "$repo" "$default_branch" "$new_commit_sha" "$commit_message" "$head_sha" "$new_tree_sha"
+      open_bootstrap_pull_request "$repo" "$default_branch" "$new_commit_sha" "$commit_message"
       return $?
     fi
     return 1

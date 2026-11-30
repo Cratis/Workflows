@@ -97,10 +97,6 @@ elif method == 'POST' and endpoint.endswith('/git/refs'):
     else:
         proposals[branch] = fields['sha']
         result = ref(branch, fields['sha'])
-elif method == 'GET' and endpoint.endswith('/pulls'):
-    branch = fields['head'].removeprefix('Cratis:')
-    assert fields['state'] == 'open' and '--paginate' in a and '--slurp' in a
-    result = [[pr for pr in r.get('pulls', []) if pr['head']['ref'] == branch and pr['state'] == 'open']]
 elif method == 'POST' and endpoint.endswith('/pulls'):
     branch = fields['head']
     result = dict(pull(42, branch, fields['base'], r['proposal_heads'][branch]), title=fields['title'], body=fields['body'])
@@ -361,8 +357,8 @@ class BootstrapRolloutTests(unittest.TestCase):
         self.assertIn('pull requests opened/updated: 1', out)
         self.assertRegex(out, r'Summary:\s+0 failure\(s\)')
 
-    def test_collision_preserves_independent_proposal_and_reconciles_the_alternate(self):
-        self.initialize(['Alpha'])
+    def test_existing_proposal_is_untouched_and_rollout_continues(self):
+        self.initialize(['Alpha', 'Beta'])
         fixed = 'bootstrap/common-workflows'
         target = {'full_name': 'Cratis/Alpha'}
         independent = 'c' * 40
@@ -370,80 +366,30 @@ class BootstrapRolloutTests(unittest.TestCase):
                     'base': {'ref': 'main', 'repo': target}, 'head': {'ref': fixed, 'sha': independent, 'repo': target}}
         self.reject_push('gh: Repository rule violations (HTTP 422)', proposal_heads={fixed: independent}, pulls=[existing])
         state = json.loads(self.state_file.read_text())
-        state['repos']['Alpha']['commits'][independent] = {'tree': {'sha': 'b' * 40}, 'parents': ['a' * 40]}
+        independent_commit = {'tree': {'sha': 'b' * 40}, 'parents': ['a' * 40]}
+        state['repos']['Alpha']['commits'][independent] = independent_commit
         self.state_file.write_text(json.dumps(state))
-        for iteration in range(2):
-            with self.subTest(iteration=iteration):
-                self.reject_push('gh: Repository rule violations (HTTP 422)')
-                out = self.run_bootstrap(['Alpha'])
-                repo = self.state['repos']['Alpha']
-                self.assertEqual(repo['proposal_heads'][fixed], independent)
-                self.assertEqual(len(repo['proposal_heads']), 2)
-                self.assertEqual(len(repo['pulls']), 2)
-                self.assertEqual(repo['pulls'][0], existing)
-                candidate = repo['pulls'][1]
-                alternate = candidate['head']['ref']
-                self.assertTrue(alternate.startswith(fixed + '-'))
-                commit = repo['commits'][repo['proposal_heads'][alternate]]
-                self.assertEqual(candidate['head']['sha'], repo['proposal_heads'][alternate])
-                self.assertEqual(candidate['base']['ref'], 'main')
-                self.assertEqual(commit['parents'], [repo['head']])
-                self.assertFalse(any('force=true' in call for call in self.state['calls']))
-                self.assertIn('pull requests opened/updated: 1', out)
-                self.assertEqual(repo['pr_labels'], ['no-release'])
-        # A reserved alternate branch can also recover a previously interrupted PR creation.
-        repo['pulls'].pop()
-        self.state_file.write_text(json.dumps(self.state))
-        self.reject_push('gh: Repository rule violations (HTTP 422)')
-        self.run_bootstrap(['Alpha'])
-        self.assertEqual(self.state['repos']['Alpha']['pulls'][1]['head'], candidate['head'])
 
-    def test_failed_fixed_proposal_inspection_does_not_create_an_alternate(self):
-        self.initialize(['Alpha'])
-        self.reject_push('gh: Repository rule violations (HTTP 422)')
-        self.run_bootstrap(['Alpha'])
-        fixed = 'bootstrap/common-workflows'
-        original = self.state['repos']['Alpha']
-        tip = original['proposal_heads'][fixed]
-        baseline = json.dumps(self.state)
-        for condition in ('ref-503', 'commit-503', 'invalid-commit'):
-            with self.subTest(condition=condition):
-                state = json.loads(baseline)
-                state['calls'] = []
-                if condition == 'invalid-commit':
-                    state['repos']['Alpha']['commits'][tip]['tree'] = {'sha': 'invalid'}
-                else:
-                    endpoint = f'git/ref/heads/{fixed}' if condition == 'ref-503' else f'git/commits/{tip}'
-                    state['api_errors'] = {f'GET repos/Cratis/Alpha/{endpoint}': 'gh: Unavailable (HTTP 503)'}
-                self.state_file.write_text(json.dumps(state))
-                self.reject_push('gh: Repository rule violations (HTTP 422)')
-                self.run_bootstrap(['Alpha'], expected=1)
-                repo = self.state['repos']['Alpha']
-                self.assertEqual(repo['proposal_heads'], {fixed: tip})
-                self.assertEqual(repo['pulls'], original['pulls'])
-                creates = [call for call in self.touched('Alpha') if '-X' in call and 'POST' in call
-                           and any(path.endswith(('/git/refs', '/pulls')) for path in call)]
-                self.assertEqual(len(creates), 1)
-                self.assertIn(f'ref=refs/heads/{fixed}', creates[0])
-
-    def test_unexpected_alternate_collision_leaves_both_branches_unchanged(self):
-        self.initialize(['Alpha'])
-        fixed = 'bootstrap/common-workflows'
-        self.reject_push('gh: Repository rule violations (HTTP 422)', proposal_heads={fixed: 'c' * 40})
-        state = json.loads(self.state_file.read_text())
-        state['repos']['Alpha']['commits']['c' * 40] = {'tree': {'sha': 'b' * 40}, 'parents': ['a' * 40]}
-        self.state_file.write_text(json.dumps(state))
-        self.run_bootstrap(['Alpha'])
-        repo = self.state['repos']['Alpha']
-        alternate = repo['pulls'][0]['head']['ref']
-        repo['proposal_heads'][alternate] = 'c' * 40
-        self.state_file.write_text(json.dumps(self.state))
-        self.reject_push('gh: Repository rule violations (HTTP 422)')
-        self.run_bootstrap(['Alpha'], expected=1)
-        repo = self.state['repos']['Alpha']
-        self.assertEqual(repo['proposal_heads'], {fixed: 'c' * 40, alternate: 'c' * 40})
-        self.assertEqual(len(repo['pulls']), 1)
-        self.assertFalse(any('force=true' in call for call in self.state['calls']))
+        out = self.run_bootstrap(['Alpha', 'Beta'], expected=1)
+        alpha = self.state['repos']['Alpha']
+        self.assertEqual(alpha['head'], 'a' * 40)
+        self.assertEqual(alpha['proposal_heads'], {fixed: independent})
+        self.assertEqual(alpha['commits'][independent], independent_commit)
+        self.assertEqual(alpha['pulls'], [existing])
+        calls = self.touched('Alpha')
+        proposal_calls = [call for call in calls if any(
+            path.endswith(('/git/refs', '/pulls', f'/git/ref/heads/{fixed}', f'/git/commits/{independent}'))
+            for path in call)]
+        self.assertEqual(proposal_calls, [calls[-1]])
+        self.assertIn('POST', calls[-1])
+        self.assertIn('repos/Cratis/Alpha/git/refs', calls[-1])
+        self.assertIn(f'ref=refs/heads/{fixed}', calls[-1])
+        patches = [call for call in calls if 'PATCH' in call]
+        self.assertEqual(len(patches), 1)
+        self.assertIn('force=false', patches[0])
+        self.assertEqual(self.state['events'], ['push Beta'] + [f'sleep {POLL}'] * (SETTLE // POLL))
+        self.assertEqual(list(self.state['run_reads']), ['Beta'])
+        self.assertRegex(out, r'Summary:\s+1 failure\(s\)')
 
     def test_default_branch_endpoint_uses_encoded_segments_and_binds_readback(self):
         branch = 'release/part#1%next'
@@ -507,8 +453,8 @@ class BootstrapRolloutTests(unittest.TestCase):
         self.assertEqual(len(pushes), 2)
 
     def test_fallback_api_failures_fail_the_repository_except_label_creation(self):
-        for endpoint, method in [('git/refs', 'POST'), ('pulls', 'GET'), ('pulls', 'POST'),
-                                 ('labels', 'POST'), ('issues/42/labels', 'POST')]:
+        for endpoint, method in [('git/refs', 'POST'), ('git/ref/heads/bootstrap/common-workflows', 'GET'),
+                                 ('pulls', 'POST'), ('labels', 'POST'), ('issues/42/labels', 'POST')]:
             with self.subTest(endpoint=endpoint, method=method):
                 self.initialize(['Alpha'])
                 self.reject_push('gh: protected branch (HTTP 422)')
@@ -518,6 +464,11 @@ class BootstrapRolloutTests(unittest.TestCase):
                 self.run_bootstrap(['Alpha'], expected=0 if endpoint == 'labels' else 1)
                 if endpoint == 'labels':
                     self.assertEqual(self.state['repos']['Alpha']['pr_labels'], ['no-release'])
+                if method == 'GET':
+                    repo = self.state['repos']['Alpha']
+                    self.assertIn('bootstrap/common-workflows', repo['proposal_heads'])
+                    self.assertFalse(repo.get('pulls'))
+                    self.assertFalse(any('repos/Cratis/Alpha/pulls' in call for call in self.touched('Alpha')))
 
     def test_unrelated_create_validation_error_is_not_a_collision(self):
         self.initialize(['Alpha'])

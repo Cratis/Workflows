@@ -1536,10 +1536,12 @@ separate approval before merging a watched file.
 
 When branch protection or rulesets reject a direct push with HTTP 422, the bootstrap
 proposes its change in an open pull request into the default branch, labeled
-`no-release`. It first tries to create `bootstrap/common-workflows`. If that ref
-already exists, it reuses only a matching open proposal or creates a separate
-branch for the inspected base and proposed tree; it never overwrites an existing
-proposal branch. This is not counted as a push or canary and triggers no stagger. This fallback requires **Pull requests: write** on the token
+`no-release` from a newly created `bootstrap/common-workflows` branch. If that
+branch already exists, the bootstrap records a failure for that repository and
+continues without changing the branch or creating a pull request. Merge the
+existing proposal and remove its branch, or delete the branch, before the next
+rollout. A proposal does not count as a push or canary and triggers no stagger.
+This fallback requires **Pull requests: write** on the token
 (in addition to repository/workflow write permissions; a classic PAT uses `repo`).
 
 A run does not start every push-triggered workflow in every repository at once
