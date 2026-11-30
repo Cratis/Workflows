@@ -41,7 +41,9 @@ def pull(number, branch, base, sha):
 
 def oid(x):
     return hashlib.sha1(json.dumps([name, x],sort_keys=True).encode()).hexdigest()
-if method == 'GET' and '/actions/runs?' in endpoint and 'head_sha=' not in endpoint:
+if f'{method} {endpoint}' in s.get('api_errors', {}):
+    error = s['api_errors'][f'{method} {endpoint}']
+elif method == 'GET' and '/actions/runs?' in endpoint and 'head_sha=' not in endpoint:
     # The pre-flight read of a canary's Actions runs.
     if name in s.get('actions_unreadable', []): error = 'HTTP 403 Resource not accessible by personal access token'
     else: result = {'total_count':0,'workflow_runs':[]}
@@ -87,8 +89,6 @@ elif method == 'POST' and endpoint.endswith('/git/commits'):
     sha = oid([body, len(r['commits'])])
     r['commits'][sha] = {'tree':{'sha':body['tree']},'parents':body['parents'],'message':body['message']}
     result = {'sha':sha}
-elif f'{method} {endpoint}' in s.get('api_errors', {}):
-    error = s['api_errors'][f'{method} {endpoint}']
 elif method == 'POST' and endpoint.endswith('/git/refs'):
     branch = fields['ref'].removeprefix('refs/heads/')
     proposals = r.setdefault('proposal_heads', {})
@@ -398,6 +398,34 @@ class BootstrapRolloutTests(unittest.TestCase):
         self.run_bootstrap(['Alpha'])
         self.assertEqual(self.state['repos']['Alpha']['pulls'][1]['head'], candidate['head'])
 
+    def test_failed_fixed_proposal_inspection_does_not_create_an_alternate(self):
+        self.initialize(['Alpha'])
+        self.reject_push('gh: Repository rule violations (HTTP 422)')
+        self.run_bootstrap(['Alpha'])
+        fixed = 'bootstrap/common-workflows'
+        original = self.state['repos']['Alpha']
+        tip = original['proposal_heads'][fixed]
+        baseline = json.dumps(self.state)
+        for condition in ('ref-503', 'commit-503', 'invalid-commit'):
+            with self.subTest(condition=condition):
+                state = json.loads(baseline)
+                state['calls'] = []
+                if condition == 'invalid-commit':
+                    state['repos']['Alpha']['commits'][tip]['tree'] = {'sha': 'invalid'}
+                else:
+                    endpoint = f'git/ref/heads/{fixed}' if condition == 'ref-503' else f'git/commits/{tip}'
+                    state['api_errors'] = {f'GET repos/Cratis/Alpha/{endpoint}': 'gh: Unavailable (HTTP 503)'}
+                self.state_file.write_text(json.dumps(state))
+                self.reject_push('gh: Repository rule violations (HTTP 422)')
+                self.run_bootstrap(['Alpha'], expected=1)
+                repo = self.state['repos']['Alpha']
+                self.assertEqual(repo['proposal_heads'], {fixed: tip})
+                self.assertEqual(repo['pulls'], original['pulls'])
+                creates = [call for call in self.touched('Alpha') if '-X' in call and 'POST' in call
+                           and any(path.endswith(('/git/refs', '/pulls')) for path in call)]
+                self.assertEqual(len(creates), 1)
+                self.assertIn(f'ref=refs/heads/{fixed}', creates[0])
+
     def test_unexpected_alternate_collision_leaves_both_branches_unchanged(self):
         self.initialize(['Alpha'])
         fixed = 'bootstrap/common-workflows'
@@ -422,7 +450,8 @@ class BootstrapRolloutTests(unittest.TestCase):
         encoded = 'release/part%231%25next'
         for condition in ('valid', 'read-ref', 'read-type', 'read-sha', 'read-error', 'patch-ref', 'patch-sha'):
             with self.subTest(condition=condition):
-                self.initialize(['Alpha'])
+                names = ['Alpha', 'Beta'] if condition.startswith('patch-') else ['Alpha']
+                self.initialize(names)
                 state = json.loads(self.state_file.read_text())
                 state['repos']['Alpha']['branch'] = branch
                 repo = state['repos']['Alpha']
@@ -439,7 +468,7 @@ class BootstrapRolloutTests(unittest.TestCase):
                 elif condition == 'patch-sha':
                     repo['write_ref_overrides'] = {'object': {'type': 'commit', 'sha': 'd' * 40}}
                 self.state_file.write_text(json.dumps(state))
-                self.run_bootstrap(['Alpha'], expected=0 if condition == 'valid' else 1)
+                self.run_bootstrap(names, expected=0 if condition == 'valid' else 1)
                 self.assertTrue(any(f'repos/Cratis/Alpha/git/ref/heads/{encoded}' in call for call in self.state['calls']))
                 patches = [call for call in self.state['calls'] if 'PATCH' in call]
                 if condition.startswith('read-'):
@@ -448,6 +477,12 @@ class BootstrapRolloutTests(unittest.TestCase):
                     self.assertEqual(len(patches), 1)
                     self.assertIn(f'repos/Cratis/Alpha/git/refs/heads/{encoded}', patches[0])
                     self.assertIn('force=false', patches[0])
+                if condition.startswith('patch-'):
+                    self.assertNotEqual(self.state['repos']['Alpha']['head'], 'a' * 40)
+                    self.assertEqual(self.state['repos']['Beta']['head'], 'a' * 40)
+                    self.assertEqual(self.touched('Beta'), [])
+                    self.assertEqual(self.state['events'], ['push Alpha'])
+                    self.assertEqual(self.state['run_reads'], {})
 
     def test_unrelated_rejection_and_non_422_rule_errors_still_fail(self):
         for error in ['gh: Validation failed (HTTP 422)', 'gh: protected branch (HTTP 403)']:

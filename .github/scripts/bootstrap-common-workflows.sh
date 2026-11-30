@@ -110,8 +110,11 @@ pull_requests_done=0
 pushed_sha=""
 # Set after each push; the next repository waits STAGGER_SECONDS before reading its HEAD.
 stagger_pending=false
-# update_repo returns this when the token cannot read the canary repository's Actions runs.
+# These update_repo failures stop the rollout rather than skipping one repository.
 ACTIONS_UNREADABLE=76
+PUSH_UNVERIFIED=77
+# A proposal mismatch is distinct from a failed or invalid inspection.
+PROPOSAL_MISMATCH=2
 
 failures_file=$(mktemp)
 
@@ -429,13 +432,18 @@ proposal_pulls() {
 }
 
 proposal_matches() {
-  local repo="$1" branch="$2" base_sha="$3" tree="$4" response path details
+  local repo="$1" branch="$2" base_sha="$3" tree="$4" response path details matches
   path=$(branch_path "$branch") || return 1
   response=$(gh api "repos/Cratis/$repo/git/ref/heads/$path") || return 1
   proposal_tip=$(ref_commit "$branch" "$response") || return 1
   details=$(gh api "repos/Cratis/$repo/git/commits/$proposal_tip") || return 1
-  jq -e --arg tip "$proposal_tip" --arg base "$base_sha" --arg tree "$tree" '
-    .sha == $tip and .tree.sha == $tree and [.parents[].sha] == [$base]' <<<"$details" >/dev/null
+  matches=$(jq -esr --arg tip "$proposal_tip" --arg base "$base_sha" --arg tree "$tree" '
+    def oid: type == "string" and (length == 40 or length == 64) and test("^[0-9a-f]+$");
+    select(length == 1) | .[0]
+    | select(.sha == $tip and (.tree.sha | oid)
+      and (.parents | type == "array" and all(.[]; .sha | oid)))
+    | (.tree.sha == $tree and [.parents[].sha] == [$base]) | tostring' <<<"$details") || return 1
+  [ "$matches" = true ] || return "$PROPOSAL_MISMATCH"
 }
 
 proposal_pr() {
@@ -458,6 +466,12 @@ open_bootstrap_pull_request() {
       if [ "$(jq -r 'length' <<<"$prs")" -eq 1 ]; then
         pr=$(jq -c '.[0]' <<<"$prs") || return 1
         if ! proposal_pr "$repo" "$base" "$branch" "$proposal_tip" "$pr"; then pr=""; fi
+      fi
+    else
+      status=$?
+      if [ "$status" -ne "$PROPOSAL_MISMATCH" ]; then
+        echo "::error::Could not verify the existing proposal branch in Cratis/$repo; leaving it unchanged."
+        return 1
       fi
     fi
     if [ -z "$pr" ]; then
@@ -888,8 +902,7 @@ update_repo() {
     -f sha="$new_commit_sha" -F force=false 2>"$push_error"); then
     rm -f "$push_error"
     if [ "$(ref_commit "$default_branch" "$push_result")" != "$new_commit_sha" ]; then
-      echo "  ⚠ The updated ref did not match the bootstrap commit in $repo."
-      return 1
+      return "$PUSH_UNVERIFIED"
     fi
   else
     push_api_error=$(cat "$push_error" 2>/dev/null || true)
@@ -920,6 +933,7 @@ mapfile -t ordered_repos <<<"$rollout"
 repos_processed=0
 canary_failed=""
 actions_unreadable=""
+push_unverified=""
 for repo in "${ordered_repos[@]}"; do
   [ -n "$repo" ] || continue
   repos_processed=$((repos_processed + 1))
@@ -932,6 +946,11 @@ for repo in "${ordered_repos[@]}"; do
   if [ "$result" -eq "$ACTIONS_UNREADABLE" ]; then
     echo "$repo" >> "$failures_file"
     actions_unreadable="$repo"
+    break
+  fi
+  if [ "$result" -eq "$PUSH_UNVERIFIED" ]; then
+    echo "$repo" >> "$failures_file"
+    push_unverified="$repo"
     break
   fi
   if [ "$result" -ne 0 ]; then echo "$repo" >> "$failures_file"; continue; fi
@@ -955,6 +974,10 @@ echo "Summary: $total_failures failure(s)"
 
 if [ -n "$actions_unreadable" ]; then
   echo "::error::Stopped before the canary Cratis/$actions_unreadable: grant PAT_WORKFLOWS Actions: Read. No repository was changed."
+  exit 1
+fi
+if [ -n "$push_unverified" ]; then
+  echo "::error::Could not verify the default branch update in Cratis/$push_unverified. The branch may have changed; inspect it before resuming the rollout."
   exit 1
 fi
 if [ -n "$canary_failed" ]; then
