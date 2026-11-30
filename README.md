@@ -258,10 +258,13 @@ checks the bundled commit before checkout or any write. In particular,
 separately reviewed change, not a package-update candidate. Failures list every
 offending path.
 
-No permissions block or repository/organization setting is changed by the reusable
-workflow. The built-in token must have repository read access even when publishing
-uses a PAT or App. Provision Bash, Git and `gh` on the chosen runner in addition to the
-existing ecosystem prerequisites. Use isolated, ephemeral runners: splitting jobs
+The update job uses the built-in token with `contents: read` only, even when
+publishing uses a PAT or App. The publish job retains the caller's permission
+ceiling and its existing authentication choices. A package restore that requires
+GitHub Packages permissions on the built-in token is not supported by the update
+job; check the restore requirements before adopting it. Provision Bash, Git and
+`gh` on the chosen runner in addition to the existing ecosystem prerequisites.
+Use isolated, ephemeral runners: splitting jobs
 does not make a persistent self-hosted runner safe if dependency code can leave
 processes or alter tools for a later job.
 
@@ -649,34 +652,14 @@ This workflow is included in the common workflow bootstrap process and is automa
 
 ## Batched releases
 
-By default `cratis/release-action` releases every merged pull request on its own. A repository can opt in to **batched releases** instead: the publish workflow also runs on a schedule, and a run releases everything merged since the last release once the oldest pending merge is older than a window. Many small merges then become one release. A scheduled run with nothing pending, or a window that has not elapsed, ends in seconds without releasing. Behavior is unchanged until a repository opts in; the [publish template](/.github/templates/publish.template.yml) carries the opt-in as a commented-out block (Stage is the pilot).
+**New adoption is on hold.** The [publish template](/.github/templates/publish.template.yml)
+uses per-merge releases. This does not change workflows that already use batched
+releases. The guidance below is for those existing installations.
 
-### Opting in
-
-Two edits to `publish.yml` (the template shows both, commented out):
-
-```yaml
-on:
-  schedule:
-    - cron: "6,21,36,51 * * * *"   # minutes from the helper below
-# ...
-      - uses: cratis/release-action@v1
-        with:
-          release-window: 60   # minutes; 0 (the default) releases per merge as before
-```
-
-Keep the concurrency group constant (no per-run or per-commit key) and keep `queue: max`.
-
-### Choosing the minutes
-
-Repositories must not all tick at the same minutes. Run the helper with the repository name and use the line it prints:
-
-```bash
-.github/scripts/batched-release-cron.sh Chronicle
-# 12,27,42,57 * * * *
-```
-
-It derives an offset from 0 to 14 from the name (a checksum, like the weekly package-update schedule) and ticks four times an hour at the offset, +15, +30 and +45. Stage predates the helper and keeps its `7,22,37,52`.
+In an existing batch workflow, a scheduled run releases pending merges together
+once the oldest pending merge reaches the configured window. A run with nothing
+pending or a window that hasn't elapsed ends without releasing. Keep the release
+concurrency group constant and keep `queue: max`.
 
 ### Releasing sooner
 
@@ -787,7 +770,7 @@ silently skip tests in one repository only.
 
 | Event | Mode | What runs |
 |---|---|---|
-| `pull_request` | `pr` | A change-detection job, then only the test projects, and with `level: test` only the tests, the change can reach. A change that reaches none skips the test job. |
+| `pull_request` | `pr` | A change-detection job, then every test in the test projects the change can reach. A change that reaches none skips the test job. |
 | `push` to the default branch | `merge` | Everything, with coverage attribution, then the coverage maps are committed. |
 | `schedule`, `workflow_dispatch`, `push` elsewhere | `nightly` | Everything, as before. |
 
@@ -804,12 +787,12 @@ the caller's even when the job never runs, but the pull request and nightly jobs
 | `cli-version` | required | Exact `Cratis.Cli` version providing `cratis affected`. The caller pins it, so a CLI release cannot change every repository at once. A range or `latest` is rejected. |
 | `runs-on` | `ubuntu-latest` | Runner label; private repositories use `cratis-arc`. **Never route the pull request jobs of a public repository to a self-hosted runner.** |
 | `mode` | `auto` | `auto` derives the mode from the event; or force `pr`, `merge` or `nightly`. |
-| `level` | `test` | `test` selects individual tests from the coverage maps; `project` runs whole affected test projects and needs no maps. Start with `project`. |
+| `level` | `test` | PR runs currently use project-level selection for both `test` and `project`. This can run more tests but needs no coverage maps. Merge and nightly modes still run everything. |
 | `configuration` | `Release` | Build configuration. |
 | `framework` | empty | Target framework, for test projects that have several. |
-| `global-json-file`, `dotnet-version` | `global.json`, empty | Where the SDK comes from; `dotnet-version` takes one extra SDK per line. `DOTNET_INSTALL_DIR` is set, so self-hosted runners work. |
+| `global-json-file`, `dotnet-version` | `global.json`, empty | The SDK configuration path (which may be nested) and any extra SDKs, one per line. `setup-dotnet` provisions the SDKs in the runner's temp directory and its version output pins the isolated CLI install. |
 | `node-version`, `prepare-command` | empty, empty | Installs Node.js and runs shell commands in the repository root before the build, for builds that embed generated assets or need a package source. `GITHUB_TOKEN` is set, and the commands may append to `GITHUB_ENV`. The command is the repository's own code, run on the checked out head. |
-| `base-ref` | pull request base | Branch the change is measured against. Set it, with `mode: pr`, to trial the selection from a push. |
+| `base-ref` | pull request base | By default PR selection uses the event's base commit. Set this branch, with `mode: pr`, to trial selection from a push. If the base commit is unavailable, run all tests. |
 | `map-branch` | default branch | Branch the merge-time run pushes the maps to. Set it to a feature branch to trial a merge-time run without touching the default branch. |
 | `split-merge` | `false` | Runs the merge-time job once per test project, in parallel, each committing its own maps; sibling map commits do not count as the branch moving. Needs a CLI with `affected projects` and `--projects`. One job for a large repository exceeds the job limit. |
 | `parallelism`, `merge-timeout-minutes` | `1`, `240` | How many coverage runs the merge-time job runs at once (`0` is one per processor; above 1 needs a CLI with `--parallelism`), and its timeout (at most 360 on a hosted runner). A large repository needs both: Chronicle's Core specs alone take hours one at a time. |
@@ -850,13 +833,22 @@ jobs:
       map-token: ${{ secrets.PAT_WORKFLOWS }}
 ```
 
-The composite action `.github/actions/affected-cli` installs the pinned CLI on its own, for workflows that call
-`cratis affected` directly:
+The composite action `.github/actions/affected-cli` installs the exact CLI pin from NuGet.org in a fresh
+runner temp directory, separate from the checkout and build caches. Install it after `setup-dotnet` and before
+repository preparation steps on an isolated, ephemeral runner. Workflows that call `cratis affected` directly
+can pass the installed SDK version from `setup-dotnet`:
 
 ```yaml
+- uses: actions/setup-dotnet@a98b56852c35b8e3190ac28c8c2271da59106c68 # v6.0.0
+  id: setup-dotnet
+  env:
+    DOTNET_INSTALL_DIR: ${{ runner.temp }}/dotnet
+  with:
+    global-json-file: global.json
 - uses: Cratis/Workflows/.github/actions/affected-cli@main
   with:
     version: 3.150.0
+    sdk-version: ${{ steps.setup-dotnet.outputs.dotnet-version }}
 ```
 
 ### Where the maps live and how they are written
@@ -873,8 +865,8 @@ never a pull request. `scripts/commit-affected-maps.sh` commits only that folder
 
 ### Safety
 
-Any doubt resolves to running more. A project with no map, a corrupted map, an unknown schema version, or a map whose
-commit is not an ancestor of `HEAD` runs in full. A change to `Directory.Build.props`, `Directory.Packages.props`,
+PR selection runs whole affected test projects without reading coverage maps. Individual-test selection can
+return when the CLI supports a separately trusted map source. A change to `Directory.Build.props`, `Directory.Packages.props`,
 `global.json`, `NuGet.config`, `.editorconfig`, `.globalconfig`, `.cratis/affected.json`, or to any file outside every
 project that is not mapped to another job, runs everything. A repository's own committed path contract can be kept by
 listing it in `runEverythingTriggers`. The selection report, `selection.json` and `selection.md`, is uploaded as an

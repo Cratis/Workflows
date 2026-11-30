@@ -13,6 +13,7 @@ import shutil
 import subprocess
 import tempfile
 import unittest
+import xml.etree.ElementTree as ET
 
 import yaml
 
@@ -106,14 +107,30 @@ class WorkflowContract(unittest.TestCase):
         self.assertIn('if [ "$MODE" != pr ]', select["run"])
         self.assertIn('echo "run-tests=true"', select["run"])
 
-    def test_failed_selection_still_runs_the_tests(self):
-        select = next(step for name, step in all_steps(workflow()) if step.get("id") == "select")
-        self.assertRegex(select["run"], r"if ! cratis affected select[\s\S]*run-tests=true")
+    def test_cli_is_installed_before_build_caches_and_preparation(self):
+        for job in workflow()["jobs"].values():
+            steps = job["steps"]
+            installer = [i for i, step in enumerate(steps) if step.get("uses", "").endswith("/affected-cli")]
+            for i, step in enumerate(steps):
+                if step.get("uses", "").endswith("/dotnet-cache") or step.get("name") == "Prepare the build":
+                    self.assertEqual(len(installer), 1)
+                    self.assertLess(installer[0], i)
 
     def test_self_hosted_setup_uses_a_writable_dotnet_directory(self):
         for name, step in all_steps(workflow()):
             if step.get("uses", "").startswith("actions/setup-dotnet@"):
                 self.assertEqual(step["env"]["DOTNET_INSTALL_DIR"], "${{ runner.temp }}/dotnet", name)
+
+    def test_each_cli_install_uses_its_jobs_provisioned_sdk(self):
+        jobs = workflow()["jobs"]
+        for name in ("detect", "test", "merge"):
+            with self.subTest(job=name):
+                steps = jobs[name]["steps"]
+                setup = next(step for step in steps if step.get("uses", "").startswith("actions/setup-dotnet@"))
+                installer = next(step for step in steps if step.get("uses", "").endswith("/affected-cli"))
+                self.assertLess(steps.index(setup), steps.index(installer))
+                self.assertEqual(setup["with"]["global-json-file"], "${{ inputs.global-json-file }}")
+                self.assertEqual(installer["with"]["sdk-version"], f"${{{{ steps.{setup['id']}.outputs.dotnet-version }}}}")
 
     def test_no_inputs_are_interpolated_into_shell_scripts(self):
         for name, step in all_steps(workflow()):
@@ -134,6 +151,7 @@ class ActionContract(unittest.TestCase):
     def test_requires_an_exact_version(self):
         action = yaml.safe_load(ACTION.read_text())
         self.assertTrue(action["inputs"]["version"]["required"])
+        self.assertTrue(action["inputs"]["sdk-version"]["required"])
         run = action["runs"]["steps"][0]["run"]
         self.assertIn("exact version", run)
         self.assertIn("--tool-path", run)
@@ -145,6 +163,243 @@ class ActionContract(unittest.TestCase):
             self.assertRegex(good, pattern.replace("[0-9A-Za-z.-]", "[0-9A-Za-z.-]"))
         for bad in ["latest", "3.*", "3.150", "[3.0,4.0)", ""]:
             self.assertNotRegex(bad, pattern)
+
+
+class Installer(unittest.TestCase):
+    def setUp(self):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.root = Path(folder.name).resolve()
+        self.workspace = self.root / "workspace"
+        runner_home = self.root / "runner home"
+        self.runner = runner_home / "runner temp"
+        self.bin = self.root / "bin"
+        for path in (self.workspace, runner_home, self.runner, self.bin):
+            path.mkdir()
+        self.sdk_version = "10.0.103"
+        (runner_home / "global.json").write_text(json.dumps({
+            "sdk": {"version": "8.0.100", "rollForward": "latestPatch"},
+        }))
+        (self.workspace / "global.json").write_text(json.dumps({
+            "sdk": {"version": "9.0.100", "rollForward": "latestPatch"},
+            "msbuild-sdks": {"Example.Sdk": "1.0.0"},
+        }))
+        (self.workspace / "NuGet.Config").write_text("not the installer configuration")
+        (self.runner / "cratis-cli").mkdir()  # A previous tool location must not be reused.
+        dotnet = self.bin / "dotnet"
+        dotnet.write_text(
+            "#!/usr/bin/env python3\n"
+            "import json, os, pathlib, sys\n"
+            "args = sys.argv[1:]\n"
+            "with open(os.environ['CALLS'], 'a') as log:\n"
+            "    keys = ('DOTNET_CLI_HOME', 'NUGET_PACKAGES', 'NUGET_HTTP_CACHE_PATH',\n"
+            "            'NUGET_PLUGINS_CACHE_PATH', 'NUGET_SCRATCH', 'NUGET_FALLBACK_PACKAGES')\n"
+            "    print(json.dumps([os.getcwd(), args, {k: os.getenv(k) for k in keys}]), file=log)\n"
+            "cwd = pathlib.Path.cwd()\n"
+            "for directory in (cwd, *cwd.parents):\n"
+            "    global_json = directory / 'global.json'\n"
+            "    if global_json.is_file():\n"
+            "        sdk = json.loads(global_json.read_text())['sdk']['version']\n"
+            "        break\n"
+            "else:\n"
+            "    sys.exit('No SDK pin found')\n"
+            "if sdk != os.environ['PROVISIONED_SDK']:\n"
+            "    sys.exit(f'SDK {sdk} is not installed')\n"
+            "if args[:2] == ['tool', 'install']:\n"
+            "    tool = pathlib.Path(args[args.index('--tool-path') + 1])\n"
+            "    tool.mkdir()\n"
+            "    cli = tool / 'cratis'\n"
+            "    cli.write_text('#!/bin/sh\\nprintf \\'%s\\\\n\\' \"$@\" > \"$PROBE_LOG\"\\nexit \"$PROBE_EXIT\"\\n')\n"
+            "    cli.chmod(0o755)\n"
+            "elif args[:2] == ['tool', 'list']:\n"
+            "    print('Package Id      Version      Commands')\n"
+            "    print('-------------------------------------')\n"
+            "    print(os.environ['INSTALLED'])\n"
+            "else:\n"
+            "    sys.exit(1)\n")
+        dotnet.chmod(0o755)
+        self.env = {
+            **os.environ, "PATH": str(self.bin) + os.pathsep + os.environ["PATH"],
+            "GITHUB_WORKSPACE": str(self.workspace), "RUNNER_TEMP": str(self.runner),
+            "CLI_VERSION": "3.150.0", "INSTALLED": "cratis.cli 3.150.0 cratis", "PROBE_EXIT": "0",
+            "PROVISIONED_SDK": self.sdk_version, "SDK_VERSION": self.sdk_version,
+            "CALLS": str(self.root / "calls"), "PROBE_LOG": str(self.root / "probe"),
+            "GITHUB_PATH": str(self.root / "path"), "GITHUB_OUTPUT": str(self.root / "output"),
+            "NUGET_PACKAGES": str(self.workspace / "packages"),
+            "NUGET_FALLBACK_PACKAGES": str(self.workspace / "fallback"),
+        }
+
+    def run_installer(self, **overrides):
+        script = yaml.safe_load(ACTION.read_text())["runs"]["steps"][0]["run"]
+        return subprocess.run([BASH, "-c", script], cwd=self.workspace,
+                              env={**self.env, **overrides}, capture_output=True, text=True)
+
+    def test_installs_only_from_the_pinned_source_and_exports_the_verified_tool(self):
+        result = self.run_installer()
+        self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
+        (cwd, install, caches), (list_cwd, tool_list, list_caches) = map(
+            json.loads, (self.root / "calls").read_text().splitlines())
+        directory = Path(cwd)
+        tool = directory / "tool"
+        config = directory / "NuGet.Config"
+        self.assertEqual(directory.parent, self.runner)
+        self.assertNotEqual(directory, self.runner / "cratis-cli")
+        self.assertEqual(list_cwd, cwd)
+        self.assertEqual(install, ["tool", "install", "Cratis.Cli", "--version", "3.150.0",
+                                   "--tool-path", str(tool), "--configfile", str(config)])
+        self.assertEqual(tool_list, ["tool", "list", "--tool-path", str(tool)])
+        self.assertEqual(caches, list_caches)
+        self.assertIsNone(caches.pop("NUGET_FALLBACK_PACKAGES"))
+        self.assertEqual(len(set(caches.values())), len(caches))
+        self.assertTrue(all(Path(path).parent == directory for path in caches.values()))
+        sources = ET.parse(config).getroot().find("packageSources")
+        self.assertEqual([node.tag for node in sources], ["clear", "add"])
+        self.assertEqual(sources[1].get("value"), "https://api.nuget.org/v3/index.json")
+        self.assertEqual((self.root / "probe").read_text().splitlines(), ["affected", "--help"])
+        self.assertEqual((self.root / "path").read_text(), f"{tool}\n")
+        self.assertEqual((self.root / "output").read_text(), f"path={tool}\n")
+
+    def test_pins_the_provisioned_sdk_and_never_runs_dotnet_from_the_checkout(self):
+        for version in (self.sdk_version, "10.0.100-preview.7.25380.108"):
+            with self.subTest(version=version):
+                calls = self.root / "calls"
+                calls.unlink(missing_ok=True)
+                result = self.run_installer(SDK_VERSION=version, PROVISIONED_SDK=version)
+                self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
+                directories = {Path(json.loads(line)[0]) for line in calls.read_text().splitlines()}
+                self.assertEqual(len(directories), 1)
+                directory = directories.pop()
+                self.assertEqual(directory.parent, self.runner)
+                generated = json.loads((directory / "global.json").read_text())
+                self.assertEqual(generated, {"sdk": {
+                    "version": version, "rollForward": "disable", "allowPrerelease": True,
+                }})
+
+    def test_rejects_invalid_sdk_versions_before_calling_dotnet(self):
+        for version in ("", "10.0.x", "10.0.103-", " 10.0.103", '10.0.103"\ninvalid'):
+            with self.subTest(version=version):
+                self.assertNotEqual(self.run_installer(SDK_VERSION=version).returncode, 0)
+                for path in ("calls", "probe", "path", "output"):
+                    self.assertFalse((self.root / path).exists())
+
+    def test_rejects_a_different_package_or_version_before_probing(self):
+        for installed in ("other.cli 3.150.0 cratis", "cratis.cli 3.150.1 cratis", "cratis.cli 3.150.0 other"):
+            with self.subTest(installed=installed):
+                self.assertNotEqual(self.run_installer(INSTALLED=installed).returncode, 0)
+                for path in ("probe", "path", "output"):
+                    self.assertFalse((self.root / path).exists())
+
+    def test_rejects_a_tool_without_affected_and_does_not_export_it(self):
+        self.assertNotEqual(self.run_installer(PROBE_EXIT="1").returncode, 0)
+        self.assertTrue((self.root / "probe").exists())
+        for path in ("path", "output"):
+            self.assertFalse((self.root / path).exists())
+
+    def test_rejects_invalid_pins_and_runner_temp_inside_the_workspace(self):
+        for overrides in ({"CLI_VERSION": "latest"}, {"RUNNER_TEMP": str(self.workspace)}):
+            with self.subTest(overrides=overrides):
+                self.assertNotEqual(self.run_installer(**overrides).returncode, 0)
+                self.assertFalse((self.root / "calls").exists())
+
+
+class SelectionSteps(unittest.TestCase):
+    def setUp(self):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.root = Path(folder.name)
+        self.repo = self.root / "repo"
+        self.repo.mkdir()
+        self.git("init", "-q")
+        self.git("config", "user.name", "Test")
+        self.git("config", "user.email", "test@example.invalid")
+        self.git("commit", "-q", "--allow-empty", "-m", "Base without maps")
+        self.base = self.git("rev-parse", "HEAD")
+        self.map = self.repo / MAPS / "tests.json"
+        self.map.parent.mkdir(parents=True)
+        self.map.write_text("invalid map")
+        self.git("add", ".")
+        self.git("commit", "-q", "-m", "Base with invalid map")
+        self.invalid_base = self.git("rev-parse", "HEAD")
+        self.map.write_text(json.dumps({"tests": [], "commit": self.base}))
+        self.git("commit", "-qam", "Changed map")
+        self.git("update-ref", "refs/remotes/origin/main", "HEAD")
+        tool = self.root / "verified tool"
+        tool.mkdir()
+        cli = tool / "cratis"
+        cli.write_text('''#!/usr/bin/env bash
+printf '%s\\n' "$@" > "$CALLS"
+if [ "$2" = select ]; then
+  mkdir -p "$RUNNER_TEMP/affected-detect"
+  printf '%s\\n' '{"runEverything":false,"projects":[{"selection":{"mode":"runAll"}}]}' > "$RUNNER_TEMP/affected-detect/selection.json"
+  exit "$SELECT_EXIT"
+fi
+''')
+        cli.chmod(0o755)
+        self.calls = self.root / "args"
+        self.output = self.root / "output"
+        self.env = {
+            **os.environ, "CLI_PATH": str(tool), "RUNNER_TEMP": str(self.root),
+            "GITHUB_OUTPUT": str(self.output), "CALLS": str(self.calls), "SELECT_EXIT": "0",
+            "MODE": "pr", "BASE_REF": "", "EVENT_BASE_REF": "main", "EVENT_BASE_SHA": self.base,
+            "SCRIPTS": str(OUTPUTS_SCRIPT.parent), "FORCE_ALL": "false", "BASE_SHA": self.base,
+            "LEVEL": "test", "CONFIGURATION": "Release", "FRAMEWORK": "",
+        }
+        jobs = workflow()["jobs"]
+        self.detect = next(s["run"] for s in jobs["detect"]["steps"] if s.get("id") == "select")
+        self.run_tests = next(s["run"] for s in jobs["test"]["steps"] if s.get("name") == "Select and run the tests")
+
+    def git(self, *args):
+        return subprocess.check_output(["git", *args], cwd=self.repo, text=True).strip()
+
+    def run_step(self, script, **overrides):
+        self.calls.unlink(missing_ok=True)
+        self.output.write_text("")
+        result = subprocess.run([BASH, "-c", script], cwd=self.repo, env={**self.env, **overrides},
+                                capture_output=True, text=True)
+        self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
+        return self.calls.read_text().splitlines() if self.calls.exists() else []
+
+    def test_detector_uses_the_event_commit_or_resolves_the_explicit_branch(self):
+        self.git("update-ref", "refs/remotes/origin/trial", self.invalid_base)
+        for ref, expected in (("", self.base), ("main", self.base), ("trial", self.invalid_base)):
+            with self.subTest(ref=ref):
+                args = self.run_step(self.detect, BASE_REF=ref)
+                self.assertEqual(args[:6], ["affected", "select", "--from", expected, "--to", "HEAD"])
+                self.assertEqual(self.output.read_text().splitlines(), [f"base-sha={expected}", "run-tests=true",
+                                                                       "run-everything=false", "test-projects=1"])
+
+    def test_pr_uses_whole_projects_regardless_of_maps_or_test_level_spelling(self):
+        for base, level in ((self.base, "test"), (self.invalid_base, "TEST"), (self.base, "project")):
+            with self.subTest(base=base, level=level):
+                args = self.run_step(self.run_tests, BASE_SHA=base, LEVEL=level)
+                self.assertEqual(args[:6], ["affected", "run", "--mode", "pr", "--level", "project"])
+                self.assertEqual(args[args.index("--from") + 1], base)
+                self.assertNotIn("--run-all", args)
+
+    def test_unknown_base_or_failed_detection_cannot_skip_work(self):
+        for overrides in ({"EVENT_BASE_SHA": ""}, {"EVENT_BASE_SHA": "f" * 40},
+                          {"BASE_REF": "missing"}, {"SELECT_EXIT": "7"}):
+            with self.subTest(overrides=overrides):
+                self.run_step(self.detect, **overrides)
+                self.assertEqual(self.output.read_text(), "run-tests=true\n")
+        for base in ("", "invalid", "f" * 40):
+            with self.subTest(base=base):
+                args = self.run_step(self.run_tests, BASE_SHA=base)
+                self.assertIn("--run-all", args)
+                self.assertNotIn("--from", args)
+
+    def test_force_all_and_non_pr_modes_do_not_skip_work(self):
+        self.assertEqual(self.run_step(self.detect, FORCE_ALL="true"), [])
+        self.assertEqual(self.output.read_text(), "run-tests=true\n")
+        self.assertIn("--run-all", self.run_step(self.run_tests, FORCE_ALL="true"))
+        for mode in ("merge", "nightly"):
+            with self.subTest(mode=mode):
+                self.assertEqual(self.run_step(self.detect, MODE=mode), [])
+                self.assertEqual(self.output.read_text(), "run-tests=true\n")
+        args = self.run_step(self.run_tests, MODE="nightly", FRAMEWORK="net10.0")
+        self.assertEqual(args[:6], ["affected", "run", "--mode", "nightly", "--level", "test"])
+        self.assertEqual(args[-2:], ["--framework", "net10.0"])
+        self.assertNotIn("--from", args)
 
 
 def run_outputs(report):

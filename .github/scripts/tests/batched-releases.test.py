@@ -1,6 +1,6 @@
 # Copyright (c) Cratis. All rights reserved.
 # Licensed under the MIT license. See LICENSE file in the project root for full license information.
-"""Offline checks for batched-release opt-in: template, cron helper and staleness decision."""
+"""Offline checks for the publish template, batch cron helper and staleness decision."""
 import importlib.util
 from pathlib import Path
 import re
@@ -24,7 +24,7 @@ def cron(repo):
     return result.stdout.strip()
 
 
-class PublishTemplateOptIn(unittest.TestCase):
+class PublishTemplate(unittest.TestCase):
     def test_keeps_queue_max(self):
         self.assertIn("  queue: max", active_lines())
 
@@ -33,11 +33,10 @@ class PublishTemplateOptIn(unittest.TestCase):
         self.assertNotRegex(active, r"(?m)^\s*schedule:")
         self.assertNotIn("release-window", active)
 
-    def test_contains_commented_opt_in_block(self):
-        lines = TEMPLATE.read_text().splitlines()
-        self.assertIn("  # schedule:", lines)
-        self.assertTrue(any(re.fullmatch(r'  #   - cron: ".*"', line) for line in lines))
-        self.assertIn("          # release-window: 60", lines)
+    def test_has_no_commented_batch_opt_in_example(self):
+        template = TEMPLATE.read_text()
+        self.assertNotRegex(template, r"(?m)^\s*#\s*(?:schedule\s*:|-\s*cron\s*:)")
+        self.assertNotIn("release-window", template)
 
 
 class BatchedReleaseCron(unittest.TestCase):
