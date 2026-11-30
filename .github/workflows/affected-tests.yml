@@ -24,7 +24,7 @@ on:
         type: string
         default: auto
       level:
-        description: test selects individual tests from coverage maps; project runs whole affected test projects and needs no maps.
+        description: Selection level (test or project). PR mode currently runs whole affected test projects at either level.
         type: string
         default: test
       configuration:
@@ -119,6 +119,7 @@ jobs:
     outputs:
       mode: ${{ steps.mode.outputs.mode }}
       run-tests: ${{ steps.select.outputs.run-tests }}
+      base-sha: ${{ steps.select.outputs.base-sha }}
       merge-projects: ${{ steps.projects.outputs.projects }}
     steps:
       - name: Resolve the mode
@@ -170,6 +171,7 @@ jobs:
           dotnet-version: ${{ inputs.dotnet-version }}
 
       - uses: ./.cratis-workflows/.github/actions/affected-cli # zizmor: ignore[self-repository] a different repository, checked out at the trusted ref
+        id: cli
         with:
           version: ${{ inputs.cli-version }}
 
@@ -177,39 +179,54 @@ jobs:
         id: select
         env:
           MODE: ${{ steps.mode.outputs.mode }}
-          BASE_REF: ${{ inputs.base-ref || github.base_ref }}
+          CLI_PATH: ${{ steps.cli.outputs.path }}
+          BASE_REF: ${{ inputs.base-ref }}
+          EVENT_BASE_REF: ${{ github.event.pull_request.base.ref }}
+          EVENT_BASE_SHA: ${{ github.event.pull_request.base.sha }}
           FORCE_ALL: ${{ contains(github.event.pull_request.labels.*.name, inputs.run-all-label) }}
           SCRIPTS: ${{ github.workspace }}/.cratis-workflows/.github/scripts
         run: |
           set -euo pipefail
-          # Only a pull request can skip work. Merge and nightly runs always run everything.
-          if [ "$MODE" != pr ]; then
+          # Only PR mode can skip work. Merge and nightly runs always run everything.
+          if [ "$MODE" != pr ] || [ "$FORCE_ALL" = true ]; then
             echo "run-tests=true" >> "$GITHUB_OUTPUT"
             exit 0
           fi
-          args=(--from "origin/$BASE_REF" --to HEAD --mode pr --level project --no-discovery --report-directory "$RUNNER_TEMP/affected-detect")
-          if [ "$FORCE_ALL" = true ]; then
-            args+=(--run-all)
+          # Use the event base unless the caller explicitly selected another ref.
+          base_sha="$EVENT_BASE_SHA"
+          if [ -n "$BASE_REF" ] && [ "$BASE_REF" != "$EVENT_BASE_REF" ]; then
+            base_sha=''
+            if git check-ref-format "refs/remotes/origin/$BASE_REF"; then
+              base_sha=$(git rev-parse --verify --quiet "refs/remotes/origin/$BASE_REF^{commit}") || base_sha=''
+            fi
           fi
+          if [[ ! "$base_sha" =~ ^[0-9a-f]{40}$ ]] || [ "$(git cat-file -t "$base_sha" 2>/dev/null)" != commit ]; then
+            echo "::warning title=affected-tests::base commit unavailable; running all tests"
+            echo "run-tests=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          args=(--from "$base_sha" --to HEAD --mode pr --level project --no-discovery --report-directory "$RUNNER_TEMP/affected-detect")
           # A selection that cannot be computed must never skip the tests.
-          if ! cratis affected select "${args[@]}"; then
+          if ! "$CLI_PATH/cratis" affected select "${args[@]}"; then
             echo "::warning title=affected-tests::selection failed; running the tests"
             echo "run-tests=true" >> "$GITHUB_OUTPUT"
             exit 0
           fi
+          echo "base-sha=$base_sha" >> "$GITHUB_OUTPUT"
           python3 "$SCRIPTS/affected-select-outputs.py" "$RUNNER_TEMP/affected-detect/selection.json"
 
       - name: List the test projects of the merge-time job
         id: projects
         env:
           MODE: ${{ steps.mode.outputs.mode }}
+          CLI_PATH: ${{ steps.cli.outputs.path }}
           SPLIT: ${{ inputs.split-merge }}
         run: |
           set -euo pipefail
           # One entry with no project means the whole repository in one job.
           projects='[""]'
           if [ "$MODE" = merge ] && [ "$SPLIT" = true ]; then
-            projects="$(cratis affected projects --output json-compact)"
+            projects="$("$CLI_PATH/cratis" affected projects --output json-compact)"
           fi
           echo "projects=$projects" >> "$GITHUB_OUTPUT"
           echo "Merge-time projects: $projects"
@@ -244,11 +261,12 @@ jobs:
           global-json-file: ${{ inputs.global-json-file }}
           dotnet-version: ${{ inputs.dotnet-version }}
 
-      - uses: ./.cratis-workflows/.github/actions/dotnet-cache # zizmor: ignore[self-repository] a different repository, checked out at the trusted ref
-
       - uses: ./.cratis-workflows/.github/actions/affected-cli # zizmor: ignore[self-repository] a different repository, checked out at the trusted ref
+        id: cli
         with:
           version: ${{ inputs.cli-version }}
+
+      - uses: ./.cratis-workflows/.github/actions/dotnet-cache # zizmor: ignore[self-repository] a different repository, checked out at the trusted ref
 
       - name: Setup node
         if: inputs.node-version != ''
@@ -267,17 +285,26 @@ jobs:
       - name: Select and run the tests
         env:
           MODE: ${{ needs.detect.outputs.mode }}
-          BASE_REF: ${{ inputs.base-ref || github.base_ref }}
+          CLI_PATH: ${{ steps.cli.outputs.path }}
+          BASE_SHA: ${{ needs.detect.outputs.base-sha }}
           LEVEL: ${{ inputs.level }}
           CONFIGURATION: ${{ inputs.configuration }}
           FRAMEWORK: ${{ inputs.framework }}
           FORCE_ALL: ${{ contains(github.event.pull_request.labels.*.name, inputs.run-all-label) }}
         run: |
           set -euo pipefail
+          # Project-level runs do not read maps. Test-level narrowing needs a separate trusted map source.
+          if [ "$MODE" = pr ] && [[ "$LEVEL" == [Tt][Ee][Ss][Tt] ]]; then
+            LEVEL=project
+          fi
           args=(--mode "$MODE" --level "$LEVEL" --configuration "$CONFIGURATION"
             --report-directory "$RUNNER_TEMP/affected-report" --results-directory "$RUNNER_TEMP/affected-results")
           if [ "$MODE" = pr ]; then
-            args+=(--from "origin/$BASE_REF" --to HEAD)
+            if [[ "$BASE_SHA" =~ ^[0-9a-f]{40}$ ]] && [ "$(git cat-file -t "$BASE_SHA" 2>/dev/null)" = commit ]; then
+              args+=(--from "$BASE_SHA" --to HEAD)
+            else
+              FORCE_ALL=true
+            fi
           fi
           if [ -n "$FRAMEWORK" ]; then
             args+=(--framework "$FRAMEWORK")
@@ -285,7 +312,7 @@ jobs:
           if [ "$FORCE_ALL" = true ]; then
             args+=(--run-all)
           fi
-          cratis affected run "${args[@]}"
+          "$CLI_PATH/cratis" affected run "${args[@]}"
 
       - name: Upload the selection report and results
         if: always()
@@ -334,12 +361,12 @@ jobs:
           global-json-file: ${{ inputs.global-json-file }}
           dotnet-version: ${{ inputs.dotnet-version }}
 
-      # Merge-time runs may save the NuGet cache; pull request runs only restore it.
-      - uses: ./.cratis-workflows/.github/actions/dotnet-cache # zizmor: ignore[self-repository] a different repository, checked out at the trusted ref
-
       - uses: ./.cratis-workflows/.github/actions/affected-cli # zizmor: ignore[self-repository] a different repository, checked out at the trusted ref
         with:
           version: ${{ inputs.cli-version }}
+
+      # Merge-time runs may save the NuGet cache; pull request runs only restore it.
+      - uses: ./.cratis-workflows/.github/actions/dotnet-cache # zizmor: ignore[self-repository] a different repository, checked out at the trusted ref
 
       - name: Setup node
         if: inputs.node-version != ''

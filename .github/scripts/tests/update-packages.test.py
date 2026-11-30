@@ -780,7 +780,17 @@ class UpdatePackagesTests(unittest.TestCase):
         self.assertIn("token: ${{ github.token }}", STEPS["Checkout repository"])
         self.assertIn("token: ${{ steps.app-token.outputs.token || secrets.PAT_WORKFLOWS || github.token }}",
                       STEPS["Checkout publication base"])
-        self.assertIsNone(re.search(r"^\s*permissions:", SOURCE, re.M))
+
+    def test_only_the_update_job_narrows_the_caller_permission_ceiling(self):
+        workflow = yaml.safe_load(SOURCE)
+        jobs = workflow["jobs"]
+        self.assertNotIn("permissions", workflow)
+        self.assertEqual(jobs["update"]["permissions"], {"contents": "read"})
+        self.assertNotIn("permissions", jobs["publish"])
+        update = json.dumps(jobs["update"])
+        for publication_credential in ("secrets.", "app-token.outputs.token"):
+            self.assertNotIn(publication_credential, update)
+        self.assertIs(jobs["update"]["steps"][0]["with"]["persist-credentials"], False)
 
     def test_shell_syntax(self):
         for name in [PREFLIGHT, HOOK, CHANGES, FREEZE, DIRECT_FREEZE, EXPORT, APPLY, PUBLISH, LEGACY, CACHE_KEY, *NPM_UPDATES]:

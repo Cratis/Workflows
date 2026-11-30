@@ -113,6 +113,8 @@ jobs:
   update:
     runs-on: ${{ inputs.runs-on }}
     timeout-minutes: 60
+    permissions:
+      contents: read
     outputs:
       changed: ${{ steps.export.outputs.changed }}
       base: ${{ steps.publication.outputs.base }}
