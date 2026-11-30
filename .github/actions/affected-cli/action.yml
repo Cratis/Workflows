@@ -39,7 +39,6 @@ runs:
             ;;
         esac
         install_dir=$(mktemp -d "$runner_temp/cratis-cli.XXXXXX")
-        cd -- "$install_dir"
         tool_path="$install_dir/tool"
         export DOTNET_CLI_HOME="$install_dir/home"
         export DOTNET_CLI_UI_LANGUAGE=en
@@ -48,6 +47,15 @@ runs:
         export NUGET_PLUGINS_CACHE_PATH="$install_dir/plugins-cache"
         export NUGET_SCRATCH="$install_dir/scratch"
         unset NUGET_FALLBACK_PACKAGES
+
+        # Carry only the resolved SDK version into the install directory, not the caller's configuration.
+        if ! sdk_version=$(cd -- "$workspace" && dotnet --version) ||
+          [[ ! "$sdk_version" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z]+([.-][0-9A-Za-z]+)*)?$ ]]; then
+          echo "::error title=affected-cli::could not resolve the provisioned .NET SDK version"
+          exit 1
+        fi
+        cd -- "$install_dir"
+        printf '{"sdk":{"version":"%s","rollForward":"disable","allowPrerelease":true}}\n' "$sdk_version" > global.json
 
         cat > NuGet.Config <<'XML'
         <configuration>

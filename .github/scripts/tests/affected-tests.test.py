@@ -159,10 +159,19 @@ class Installer(unittest.TestCase):
         self.addCleanup(folder.cleanup)
         self.root = Path(folder.name).resolve()
         self.workspace = self.root / "workspace"
-        self.runner = self.root / "runner temp"
+        runner_home = self.root / "runner home"
+        self.runner = runner_home / "runner temp"
         self.bin = self.root / "bin"
-        for path in (self.workspace, self.runner, self.bin):
+        for path in (self.workspace, runner_home, self.runner, self.bin):
             path.mkdir()
+        self.sdk_version = "10.0.103"
+        (runner_home / "global.json").write_text(json.dumps({
+            "sdk": {"version": "8.0.100", "rollForward": "latestPatch"},
+        }))
+        (self.workspace / "global.json").write_text(json.dumps({
+            "sdk": {"version": self.sdk_version, "rollForward": "latestPatch"},
+            "msbuild-sdks": {"Example.Sdk": "1.0.0"},
+        }))
         (self.workspace / "NuGet.Config").write_text("not the installer configuration")
         (self.runner / "cratis-cli").mkdir()  # A previous tool location must not be reused.
         dotnet = self.bin / "dotnet"
@@ -174,7 +183,19 @@ class Installer(unittest.TestCase):
             "    keys = ('DOTNET_CLI_HOME', 'NUGET_PACKAGES', 'NUGET_HTTP_CACHE_PATH',\n"
             "            'NUGET_PLUGINS_CACHE_PATH', 'NUGET_SCRATCH', 'NUGET_FALLBACK_PACKAGES')\n"
             "    print(json.dumps([os.getcwd(), args, {k: os.getenv(k) for k in keys}]), file=log)\n"
-            "if args[:2] == ['tool', 'install']:\n"
+            "cwd = pathlib.Path.cwd()\n"
+            "for directory in (cwd, *cwd.parents):\n"
+            "    global_json = directory / 'global.json'\n"
+            "    if global_json.is_file():\n"
+            "        sdk = json.loads(global_json.read_text())['sdk']['version']\n"
+            "        break\n"
+            "else:\n"
+            "    sys.exit('No SDK pin found')\n"
+            "if sdk != os.environ['PROVISIONED_SDK']:\n"
+            "    sys.exit(f'SDK {sdk} is not installed')\n"
+            "if args == ['--version']:\n"
+            "    print(sdk)\n"
+            "elif args[:2] == ['tool', 'install']:\n"
             "    tool = pathlib.Path(args[args.index('--tool-path') + 1])\n"
             "    tool.mkdir()\n"
             "    cli = tool / 'cratis'\n"
@@ -191,6 +212,7 @@ class Installer(unittest.TestCase):
             **os.environ, "PATH": str(self.bin) + os.pathsep + os.environ["PATH"],
             "GITHUB_WORKSPACE": str(self.workspace), "RUNNER_TEMP": str(self.runner),
             "CLI_VERSION": "3.150.0", "INSTALLED": "cratis.cli 3.150.0 cratis", "PROBE_EXIT": "0",
+            "PROVISIONED_SDK": self.sdk_version,
             "CALLS": str(self.root / "calls"), "PROBE_LOG": str(self.root / "probe"),
             "GITHUB_PATH": str(self.root / "path"), "GITHUB_OUTPUT": str(self.root / "output"),
             "NUGET_PACKAGES": str(self.workspace / "packages"),
@@ -205,7 +227,7 @@ class Installer(unittest.TestCase):
     def test_installs_only_from_the_pinned_source_and_exports_the_verified_tool(self):
         result = self.run_installer()
         self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
-        (cwd, install, caches), (list_cwd, tool_list, list_caches) = map(
+        _, (cwd, install, caches), (list_cwd, tool_list, list_caches) = map(
             json.loads, (self.root / "calls").read_text().splitlines())
         directory = Path(cwd)
         tool = directory / "tool"
@@ -226,6 +248,17 @@ class Installer(unittest.TestCase):
         self.assertEqual((self.root / "probe").read_text().splitlines(), ["affected", "--help"])
         self.assertEqual((self.root / "path").read_text(), f"{tool}\n")
         self.assertEqual((self.root / "output").read_text(), f"path={tool}\n")
+
+    def test_uses_the_provisioned_sdk_instead_of_the_runner_parent_pin(self):
+        result = self.run_installer()
+        self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
+        (resolution_cwd, resolution_args, _), (install_cwd, _, _), _ = map(
+            json.loads, (self.root / "calls").read_text().splitlines())
+        self.assertEqual((resolution_cwd, resolution_args), (str(self.workspace), ["--version"]))
+        generated = json.loads((Path(install_cwd) / "global.json").read_text())
+        self.assertEqual(generated, {"sdk": {
+            "version": self.sdk_version, "rollForward": "disable", "allowPrerelease": True,
+        }})
 
     def test_rejects_a_different_package_or_version_before_probing(self):
         for installed in ("other.cli 3.150.0 cratis", "cratis.cli 3.150.1 cratis", "cratis.cli 3.150.0 other"):
