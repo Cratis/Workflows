@@ -227,13 +227,13 @@ def matrix_rows(job, context):
     if not isinstance(matrix, dict):
         return [UnknownMatrix("strategy.matrix is not static")]
     try:
-        matrix = matrix_fields(matrix)
+        # Matrix directives are case-sensitive; only context property names are folded.
         include = matrix.get("include", [])
         exclude = matrix.get("exclude", [])
         if any(not isinstance(entries, list) or not all(isinstance(entry, dict) for entry in entries)
                for entries in (include, exclude)):
             raise Unresolved("matrix include or exclude is not static")
-        axes = {key: values for key, values in matrix.items() if key not in ("include", "exclude")}
+        axes = matrix_fields({key: values for key, values in matrix.items() if key not in ("include", "exclude")})
         if any(not isinstance(values, list) for values in axes.values()):
             raise Unresolved("a matrix axis is not static")
         if prod(map(len, axes.values())) > MAX_MATRIX_ROWS or len(include) > MAX_MATRIX_ROWS:

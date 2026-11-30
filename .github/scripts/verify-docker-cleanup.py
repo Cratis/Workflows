@@ -9,7 +9,8 @@ job still removes containers that parallel steps or Testcontainers in the same j
 A cleanup must carry `--filter label=...` so it only touches what the run created.
 
 The shell scan is textual (by logical line after joining `\\` continuations). In Actions YAML,
-it scans the YAML source and, when PyYAML is available, also decodes run steps.
+it scans the YAML source and, when PyYAML is available, also decodes run steps. Folded run bodies
+are checked as decoded shell, not as separate YAML source lines.
 
 Exit codes: 0 ran clean, 1 found violations, 2 could not run.
 """
@@ -144,17 +145,27 @@ def action_steps(relative, text, kind):
 
 def decoded_runs(relative, steps):
     for step in steps:
-        run = fields(step).get("run")
-        if run is None:
+        if not isinstance(step, yaml.MappingNode):
             continue
+        entry = next(((key, value) for key, value in reversed(step.value)
+                      if isinstance(key, yaml.ScalarNode) and key.value == "run"), None)
+        if entry is None:
+            continue
+        key, run = entry
         if not isinstance(run, yaml.ScalarNode) or run.tag != "tag:yaml.org,2002:str":
             raise CouldNotRun(f"{relative}:{run.start_mark.line + 1}: run is not a string")
-        yield run
+        yield key, run
 
 
-def without_inline_step_names(text, steps):
-    """Ignore simple display-only names without hiding other values on the same line."""
+def physical_source(text, steps, runs):
+    """Keep source coverage outside recognized folded run bodies and simple step names."""
     lines = text.splitlines(keepends=True)
+    for key, run in runs:
+        # A previous scalar referenced by an alias can belong to another YAML surface.
+        if run.style == ">" and key.end_mark.index <= run.start_mark.index:
+            start, end = run.start_mark, run.end_mark
+            first, stop = start.line + 1, end.line + bool(end.column)
+            lines[first:stop] = ["\n"] * (stop - first)
     for step in steps:
         name = fields(step).get("name")
         if not isinstance(name, yaml.ScalarNode):
@@ -171,14 +182,15 @@ def without_inline_step_names(text, steps):
 def scan_text(relative, text):
     kind = actions_yaml(relative)
     steps = list(action_steps(relative, text, kind)) if kind and yaml is not None else []
-    source = without_inline_step_names(text, steps) if steps else text
+    runs = list(decoded_runs(relative, steps))
+    source = physical_source(text, steps, runs) if steps else text
     physical = [(number, reason) for number, line in logical_lines(source, uses_slash_comments(relative))
                 for reason in line_violations(line)]
     if not steps:
         return physical
 
     decoded = []
-    for run in decoded_runs(relative, steps):
+    for _, run in runs:
         start, end = run.start_mark, run.end_mark
         first = start.line + 1
         last = end.line + bool(end.column)

@@ -150,10 +150,25 @@ class ActionsYamlTests(unittest.TestCase):
         self.assertEqual(checker.scan_text(path, scoped), [])
 
     def test_run_hit_is_only_counted_once_when_both_scans_find_it(self):
-        for scalar, line in (("", 4), (" |\n          ", 5), (" >-\n          ", 5)):
+        for scalar, line in (("", 4), (" |\n          ", 5), (" >-\n          ", 4)):
             with self.subTest(scalar=scalar):
                 body = "jobs:\n  job:\n    steps:\n      - run:" + (scalar or " ") + d("system prune -af\n")
                 self.assertEqual(checker.scan_text(".github/workflows/ci.yml", body), [(line, PRUNE)])
+
+    def test_folded_run_scope_on_the_next_line_is_honored(self):
+        path = ".github/workflows/ci.yml"
+        folded = ("jobs:\n  job:\n    steps:\n      - run: >-\n          " + d("system prune -af\n")
+                  + "          --filter label=run=1")
+        self.assertEqual(checker.scan_text(path, folded), [])
+        self.assertEqual(checker.scan_text(path, folded.replace("          --filter", "\n          --filter")),
+                         [(4, PRUNE)])
+        unrelated = "\n        env:\n          CLEAN: " + d("system prune -af")
+        self.assertEqual(checker.scan_text(path, folded + unrelated), [(8, PRUNE)])
+
+    def test_folded_run_alias_keeps_physical_scan_of_its_non_run_definition(self):
+        workflow = ("jobs:\n  job:\n    env:\n      CLEAN: &clean >-\n        " + d("system prune -af\n")
+                    + "        --filter label=run=1\n    steps:\n      - run: *clean\n")
+        self.assertEqual(checker.scan_text(".github/workflows/ci.yml", workflow), [(5, PRUNE)])
 
     def test_missing_yaml_warns_once_and_keeps_physical_line_scan(self):
         with tempfile.TemporaryDirectory() as directory:

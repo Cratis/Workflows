@@ -168,6 +168,25 @@ class MatrixRowTests(unittest.TestCase):
         self.assertEqual(self.check_matrix(matrix), [])
         self.assertEqual(self.check_matrix(matrix, label="matrix.HOSTED"), [])
 
+    def test_case_variant_directives_are_axes(self):
+        cases = (
+            ("        runner: [ubuntu-latest, cratis-arc]\n        Exclude: [{runner: cratis-arc}]\n",
+             "${{ matrix.runner }}", "self-hosted label 'cratis-arc'"),
+            ("        Include: [{runner: ubuntu-latest}]\n",
+             "${{ matrix.runner || 'cratis-arc' }}", "unresolved runner"),
+        )
+        for matrix, expression, reason in cases:
+            for reusable in (False, True):
+                with self.subTest(matrix=matrix, reusable=reusable):
+                    findings = self.check_matrix(matrix, reusable, expression=expression)
+                    self.assertEqual(len(findings), 1)
+                    self.assertIn(reason, findings[0])
+
+    def test_case_variant_axis_can_be_used_alongside_an_exact_directive(self):
+        matrix = ("        Include: [windows-latest, ubuntu-latest]\n"
+                  "        include:\n          - INCLUDE: ubuntu-latest\n            label: macos-latest\n")
+        self.assertEqual(self.check_matrix(matrix, expression="${{ matrix.include }}"), [])
+
     def test_ambiguous_keys_and_undeclared_properties_are_unresolved(self):
         cases = ("        os: [ubuntu-latest]\n",
                  "        runner: [ubuntu-latest]\n        Runner: [cratis-arc]\n",
