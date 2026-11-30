@@ -413,7 +413,7 @@ open_bootstrap_pull_request() {
         <<<"$response" >/dev/null 2>&1; }; then
       echo "::error::Cratis/$repo already has a $branch proposal branch. Merge the proposal and remove its branch, or delete the branch, before the next rollout run."
     else
-      echo "  Could not create the proposal branch."
+      echo "::error::Could not create the proposal branch in Cratis/$repo; no pull request was created."
     fi
     rm -f "$error"
     return 1
@@ -845,11 +845,20 @@ update_repo() {
     [ -n "$push_api_error" ] && echo "    API error: $push_api_error"
     [ -n "$push_msg" ]       && echo "    GitHub message: $push_msg"
     rm -f "$push_error"
+    # Only a definite HTTP refusal permits continuing. The update may have been
+    # applied before a timeout, transport failure, or server error was reported.
+    local push_status
+    push_status=$(sed -nE 's/^gh: HTTP ([0-9]{3})$/\1/p; s/^.* \(HTTP ([0-9]{3})\)$/\1/p' <<<"$push_api_error")
+    case "$push_status" in
+      408|499) return "$PUSH_UNVERIFIED" ;;
+      4[0-9][0-9]) ;;
+      *) return "$PUSH_UNVERIFIED" ;;
+    esac
     if [ "$attempt" -eq 0 ] && grep -Eqi 'not a fast forward|not fast forward|non-fast-forward' <<<"$push_api_error $push_msg"; then
       echo "  Branch moved; retrying once from fresh HEAD"
       return 75
     fi
-    if grep -qi 'HTTP 422' <<<"$push_api_error" \
+    if [ "$push_status" = 422 ] \
       && grep -Eqi 'required status checks?|protected branch|Repository rule violations|ruleset' <<<"$push_api_error $push_msg"; then
       open_bootstrap_pull_request "$repo" "$default_branch" "$new_commit_sha" "$commit_message"
       return $?

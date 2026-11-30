@@ -115,7 +115,12 @@ elif method == 'PATCH' and '/git/refs/heads/' in endpoint:
     if errors:
         rejection = errors.pop(0)
         error = rejection['error']
-        result = {'message':rejection.get('message', '')}
+        if rejection.get('applied'):
+            assert r['commits'][fields['sha']]['parents'] == [r['head']]
+            r['head'] = fields['sha']
+            s['events'].append('push ' + name)
+        if rejection['message']:
+            result = {'message':rejection['message']}
     elif r['commits'][fields['sha']]['parents'] != [r['head']]:
         error = 'Update is not a fast forward (HTTP 422)'
     else:
@@ -197,9 +202,9 @@ class BootstrapRolloutTests(unittest.TestCase):
         self.state = json.loads(self.state_file.read_text())
         return output
 
-    def reject_push(self, error, message='', **repo_state):
+    def reject_push(self, error, message='', *, applied=False, **repo_state):
         state = json.loads(self.state_file.read_text())
-        state['repos']['Alpha'].update(repo_state, push_errors=[{'error': error, 'message': message}])
+        state['repos']['Alpha'].update(repo_state, push_errors=[{'error': error, 'message': message, 'applied': applied}])
         self.state_file.write_text(json.dumps(state))
 
     def message(self, name):
@@ -429,6 +434,21 @@ class BootstrapRolloutTests(unittest.TestCase):
                     self.assertEqual(self.touched('Beta'), [])
                     self.assertEqual(self.state['events'], ['push Alpha'])
                     self.assertEqual(self.state['run_reads'], {})
+
+    def test_ambiguous_patch_error_after_push_stops_before_the_next_repository(self):
+        for error, message in [('EOF', ''), ('gh: Service unavailable (HTTP 503)', 'Not a fast forward (HTTP 422)')]:
+            with self.subTest(error=error):
+                self.initialize(['Alpha', 'Beta'])
+                self.reject_push(error, message, applied=True)
+                self.run_bootstrap(['Alpha', 'Beta'], expected=1)
+                patches = [call for call in self.touched('Alpha') if 'PATCH' in call]
+                self.assertEqual(len(patches), 1)
+                self.assertIn(f"sha={self.state['repos']['Alpha']['head']}", patches[0])
+                self.assertNotEqual(self.state['repos']['Alpha']['head'], 'a' * 40)
+                self.assertEqual(self.state['repos']['Beta']['head'], 'a' * 40)
+                self.assertEqual(self.touched('Beta'), [])
+                self.assertEqual(self.state['events'], ['push Alpha'])
+                self.assertEqual(self.state['run_reads'], {})
 
     def test_unrelated_rejection_and_non_422_rule_errors_still_fail(self):
         for error in ['gh: Validation failed (HTTP 422)', 'gh: protected branch (HTTP 403)']:
