@@ -327,12 +327,28 @@ class SelectionSteps(unittest.TestCase):
         tool.mkdir()
         cli = tool / "cratis"
         cli.write_text('''#!/usr/bin/env bash
-printf '%s\\n' "$@" > "$CALLS"
-if [ "$2" = select ]; then
-  mkdir -p "$RUNNER_TEMP/affected-detect"
-  printf '%s\\n' '{"runEverything":false,"projects":[{"selection":{"mode":"runAll"}}]}' > "$RUNNER_TEMP/affected-detect/selection.json"
-  exit "$SELECT_EXIT"
-fi
+case "$2" in
+  select|run)
+    printf '%s\\n' "$@" > "$CALLS"
+    report_dir="$RUNNER_TEMP/affected-report"
+    report="$RUN_REPORT"
+    if [ "$2" = select ]; then
+      report_dir="$RUNNER_TEMP/affected-detect"
+      report="$SELECT_REPORT"
+      [ "$SELECT_EXIT" = 0 ] || exit "$SELECT_EXIT"
+    fi
+    if [ "$report" != missing ]; then
+      mkdir -p "$report_dir"
+      printf '%s\\n' "$report" > "$report_dir/selection.json"
+    fi
+    ;;
+  projects)
+    [ "$3 $4" = '--output json-compact' ] || exit 9
+    printf '%s\\n' "$PROJECTS_REPORT"
+    exit "$PROJECTS_EXIT"
+    ;;
+  *) exit 9 ;;
+esac
 ''')
         cli.chmod(0o755)
         self.calls = self.root / "args"
@@ -343,20 +359,26 @@ fi
             "MODE": "pr", "BASE_REF": "", "EVENT_BASE_REF": "main", "EVENT_BASE_SHA": self.base,
             "SCRIPTS": str(OUTPUTS_SCRIPT.parent), "FORCE_ALL": "false", "BASE_SHA": self.base,
             "LEVEL": "test", "CONFIGURATION": "Release", "FRAMEWORK": "",
+            "COLLECTOR": "dotnet-coverage", "PARALLELISM": "1", "PROJECT": "",
+            "SELECT_REPORT": json.dumps({"runEverything": False, "projects": [project("all")]}),
+            "RUN_REPORT": json.dumps({"runEverything": True, "projects": [project("all")]}),
+            "PROJECTS_EXIT": "0", "PROJECTS_REPORT": "[]",
         }
         jobs = workflow()["jobs"]
         self.detect = next(s["run"] for s in jobs["detect"]["steps"] if s.get("id") == "select")
         self.run_tests = next(s["run"] for s in jobs["test"]["steps"] if s.get("name") == "Select and run the tests")
+        self.merge = next(s["run"] for s in jobs["merge"]["steps"] if s.get("name") == "Run every test with coverage attribution")
+        self.aggregate = jobs["affected-tests"]["steps"][0]["run"]
 
     def git(self, *args):
         return subprocess.check_output(["git", *args], cwd=self.repo, text=True).strip()
 
-    def run_step(self, script, **overrides):
+    def run_step(self, script, expected=0, **overrides):
         self.calls.unlink(missing_ok=True)
         self.output.write_text("")
         result = subprocess.run([BASH, "-c", script], cwd=self.repo, env={**self.env, **overrides},
                                 capture_output=True, text=True)
-        self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
+        self.assertEqual(result.returncode, expected, result.stderr + result.stdout)
         return self.calls.read_text().splitlines() if self.calls.exists() else []
 
     def test_detector_uses_the_event_commit_or_resolves_the_explicit_branch(self):
@@ -402,44 +424,38 @@ fi
         self.assertNotIn("--from", args)
 
 
-def run_outputs(report):
-    with tempfile.TemporaryDirectory() as folder:
-        path = Path(folder) / "selection.json"
-        output = Path(folder) / "github-output"
-        if report is not None:
-            path.write_text(report if isinstance(report, str) else json.dumps(report))
-        result = subprocess.run(
-            ["python3", "-B", str(OUTPUTS_SCRIPT), str(path)],
-            env={**os.environ, "GITHUB_OUTPUT": str(output)}, capture_output=True, text=True, check=True)
-        return dict(line.split("=", 1) for line in output.read_text().splitlines()), result
+    def test_detect_requires_strict_empty_discovery_and_keeps_known_skips(self):
+        empty = json.dumps({"runEverything": True, "projects": []})
+        for overrides in ({"PROJECTS_EXIT": "7"}, {"PROJECTS_REPORT": "{}"},
+                          {"PROJECTS_REPORT": '["Source/Test.csproj"]'}):
+            with self.subTest(overrides=overrides):
+                self.run_step(self.detect, expected=1, SELECT_REPORT=empty, **overrides)
+                self.assertNotIn("run-tests=false", self.output.read_text())
+        self.run_step(self.detect, SELECT_REPORT=empty)
+        self.assertIn("run-tests=false", self.output.read_text())
+        self.run_step(self.detect, PROJECTS_EXIT="7",
+                      SELECT_REPORT=json.dumps({"runEverything": False, "projects": [project("skip")]}))
+        self.assertIn("run-tests=false", self.output.read_text())
+
+    def test_execution_validates_real_report_when_detection_does_not_select(self):
+        self.run_step(self.detect, SELECT_EXIT="7")
+        self.assertEqual(self.output.read_text(), "run-tests=true\n")
+        empty = json.dumps({"runEverything": True, "projects": []})
+        for script, overrides in ((self.run_tests, {"BASE_SHA": ""}), (self.run_tests, {"FORCE_ALL": "true"}),
+                                  (self.run_tests, {"MODE": "nightly"}), (self.merge, {})):
+            with self.subTest(overrides=overrides):
+                self.run_step(script, expected=1, RUN_REPORT=empty, PROJECTS_EXIT="7", **overrides)
+                self.run_step(script, expected=1, RUN_REPORT="{}", **overrides)
+                self.run_step(script, RUN_REPORT=empty, **overrides)
+                # Failure to write a new report must not consume the previous valid report.
+                self.run_step(script, expected=1, RUN_REPORT="missing", **overrides)
+                self.run_step(script, PROJECTS_EXIT="7", **overrides)
+        self.run_step(self.aggregate, expected=1, RESULTS="success failure skipped")
+        self.run_step(self.aggregate, expected=1, RESULTS="success skipped failure")
 
 
 def project(mode):
     return {"selection": {"project": "p", "mode": mode}}
-
-
-class SelectOutputs(unittest.TestCase):
-    def test_run_tests_when_any_project_runs(self):
-        values, _ = run_outputs({"runEverything": False, "projects": [project("skip"), project("filtered")]})
-        self.assertEqual(values, {"run-tests": "true", "run-everything": "false", "test-projects": "1"})
-
-    def test_skip_the_test_job_when_every_project_is_skipped(self):
-        values, _ = run_outputs({"runEverything": False, "projects": [project("skip"), project("skip")]})
-        self.assertEqual(values["run-tests"], "false")
-
-    def test_skip_the_test_job_when_there_are_no_test_projects(self):
-        values, _ = run_outputs({"runEverything": False, "projects": []})
-        self.assertEqual(values["run-tests"], "false")
-
-    def test_run_everything_is_reported(self):
-        values, _ = run_outputs({"runEverything": True, "projects": [project("all")]})
-        self.assertEqual((values["run-tests"], values["run-everything"]), ("true", "true"))
-
-    def test_unreadable_or_corrupted_reports_run_the_tests(self):
-        for report in [None, "not json", {"projects": "x"}, {"runEverything": False}]:
-            values, result = run_outputs(report)
-            self.assertEqual(values["run-tests"], "true", report)
-            self.assertIn("running the tests", result.stderr)
 
 
 class Remote:
@@ -507,12 +523,27 @@ class CommitMaps(unittest.TestCase):
         self.assertEqual(self.remote.git(self.remote.remote, "log", "-1", "--format=%an"), "github-actions[bot]")
         self.assertNotIn("[skip ci]", self.remote.git(self.remote.remote, "log", "-1", "--format=%B"))
 
-    def test_only_the_maps_are_committed(self):
+    def test_only_the_maps_are_committed_even_with_build_staging(self):
         self.remote.write(self.remote.clone, f"{MAPS}/a.json", "{}\n")
+        self.remote.write(self.remote.clone, f"{MAPS}/notes.txt", "not a map")
+        self.remote.write(self.remote.clone, "src.txt", "changed")
         self.remote.write(self.remote.clone, "unrelated.txt", "build output")
-        self.assertEqual(self.remote.commit_maps().returncode, 0)
+        self.remote.git(self.remote.clone, "add", "--", "src.txt", "unrelated.txt", f"{MAPS}/notes.txt")
+        staged = self.remote.git(self.remote.clone, "diff", "--cached")
+        result = self.remote.commit_maps()
+        self.assertEqual(result.returncode, 0, result.stderr)
         files = self.remote.git(self.remote.remote, "show", "--name-only", "--format=", "main").split()
         self.assertEqual(files, [f"{MAPS}/a.json"])
+        self.assertEqual(self.remote.git(self.remote.remote, "show", "main:src.txt"), "one")
+        self.assertEqual(self.remote.git(self.remote.clone, "diff", "--cached"), staged)
+
+    def test_unrelated_staging_does_not_publish_a_commit(self):
+        self.remote.write(self.remote.clone, "unrelated.txt", "build output")
+        self.remote.git(self.remote.clone, "add", "--", "unrelated.txt")
+        result = self.remote.commit_maps()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.remote.tip(), self.remote.tested)
+        self.assertEqual(self.remote.git(self.remote.clone, "diff", "--cached", "--name-only"), "unrelated.txt")
 
     def test_deleted_maps_are_committed(self):
         self.remote.write(self.remote.clone, f"{MAPS}/old.json", "{}\n")
@@ -551,6 +582,8 @@ class CommitMaps(unittest.TestCase):
         hook = self.remote.clone / ".git/hooks/pre-push"
         hook.write_text(f"#!/bin/sh\nif [ ! -e '{marker}' ]; then touch '{marker}'; git -C '{racer}' push --quiet origin HEAD:main; fi\nexit 0\n")
         hook.chmod(0o755)
+        self.remote.write(self.remote.clone, "unrelated.txt", "staged before merge")
+        self.remote.git(self.remote.clone, "add", "--", "unrelated.txt")
         before = self.remote.count()
         result = self.remote.commit_maps()
         self.assertEqual(result.returncode, 0, result.stderr)
@@ -559,6 +592,7 @@ class CommitMaps(unittest.TestCase):
         files = self.remote.git(self.remote.remote, "ls-tree", "-r", "--name-only", "main").split()
         self.assertIn(f"{MAPS}/a.json", files)
         self.assertIn("raced.txt", files)
+        self.assertNotIn("unrelated.txt", files)
         self.assertGreater(self.remote.count(), before + 1)  # the racing commit, our map commit and the merge
 
     def test_a_push_that_never_succeeds_is_not_fatal(self):
