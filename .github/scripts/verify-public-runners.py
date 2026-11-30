@@ -15,6 +15,8 @@ Exit codes: 0 ran clean, 1 found violations, 2 could not run.
 import argparse
 import base64
 import json
+from itertools import product
+from math import prod
 import re
 import subprocess
 import sys
@@ -30,6 +32,7 @@ OWNER = "Cratis"
 WORKFLOW_SUFFIXES = (".yml", ".yaml")
 PULL_REQUEST_TRIGGERS = {"pull_request", "pull_request_target"}
 MAX_DEPTH = 8
+MAX_MATRIX_ROWS = 256
 USES_PATTERN = re.compile(r"^([^/@\s]+)/([^/@\s]+)/(\.github/workflows/[^@\s]+)@(\S+)$")
 SINGLE_EXPRESSION = re.compile(r"^\s*\$\{\{(.*)\}\}\s*$", re.DOTALL)
 LITERAL = re.compile(r"^'((?:[^']|'')*)'$")
@@ -110,9 +113,9 @@ class Context:
         if scope == "inputs":
             value = next((item for key, item in source.items() if key.lower() == name.lower()), "")
         else:
-            value = source.get(name)
-            if value is None:
-                raise Unresolved(f"matrix.{name} is not defined in strategy.matrix")
+            key = matrix_key(name)
+            value = source.get(key, Unresolved(f"matrix.{name} is not defined in strategy.matrix"))
+            return matrix_labels(value)
         if isinstance(value, Unresolved):
             raise value
         values = value if isinstance(value, list) else [value]
@@ -162,45 +165,103 @@ class UnknownMatrix(dict):
         return Unresolved(f"matrix.{key} is unknown: {self.reason}")
 
 
-def flatten_labels(value, context):
-    """Resolve a matrix value to flat labels; a mapping or an unresolvable expression raises Unresolved."""
+def matrix_key(key):
+    if not isinstance(key, str):
+        raise Unresolved("matrix has a non-string key")
+    return key.lower()
+
+
+def matrix_fields(mapping):
+    fields = {}
+    for key, value in mapping.items():
+        normalized = matrix_key(key)
+        if normalized in fields:
+            raise Unresolved(f"matrix has ambiguous key '{normalized}'")
+        fields[normalized] = value
+    return fields
+
+
+def matrix_labels(value):
+    if isinstance(value, Unresolved):
+        raise value
     if isinstance(value, list):
-        return [label for item in value for label in flatten_labels(item, context)]
+        return [label for item in value for label in matrix_labels(item)]
     if isinstance(value, dict):
         raise Unresolved("a matrix value is a mapping, not a label")
-    labels = resolve_text(value, context)
-    if not labels:
-        raise Unresolved(f"matrix value {value!r} resolves to no label")
-    return labels
+    if value is None or value is False or value == 0:
+        return []
+    return [str(value)] if str(value) else []
 
 
-def matrix_values(job, context):
-    """Map each matrix key of a job to its resolved labels (or an Unresolved), including `include` entries."""
+def resolve_cell(value, context):
+    if isinstance(value, list):
+        return [resolve_cell(item, context) for item in value]
+    if isinstance(value, dict):
+        return {key: resolve_cell(item, context) for key, item in value.items()}
+    if isinstance(value, str) and "${{" in value:
+        resolved = safe_resolve(value, context)
+        if isinstance(resolved, list):
+            return resolved[0] if len(resolved) == 1 else resolved
+        return resolved
+    return value
+
+
+def cell_matches(left, right):
+    if isinstance(left, Unresolved) or isinstance(right, Unresolved):
+        raise Unresolved("matrix include or exclude depends on an unknown cell")
+    if type(left) is not type(right):
+        return False
+    if isinstance(left, list):
+        return len(left) == len(right) and all(cell_matches(a, b) for a, b in zip(left, right))
+    if isinstance(left, dict):
+        return left.keys() == right.keys() and all(cell_matches(left[key], right[key]) for key in left)
+    return left == right
+
+
+def matrix_rows(job, context):
+    """Expand feasible static rows. Unknown shapes are never treated as a hosted-only matrix."""
     strategy = job.get("strategy")
-    matrix = strategy.get("matrix") if isinstance(strategy, dict) else None
-    if matrix is None:
-        return {}
+    if not isinstance(strategy, dict) or "matrix" not in strategy:
+        return [{}]
+    matrix = strategy["matrix"]
     if not isinstance(matrix, dict):
-        return UnknownMatrix("strategy.matrix is an expression")
-    include = matrix.get("include") or []
-    exclude = matrix.get("exclude") or []
-    if not isinstance(include, list) or not isinstance(exclude, list) or \
-            not all(isinstance(entry, dict) for entry in include):
-        return UnknownMatrix("matrix include or exclude is an expression")
-    entries = [{key: item} for key, item in matrix.items() if key not in ("include", "exclude")]
-    entries += [{key: item} for entry in include for key, item in entry.items()]
-    values = {}
-    for entry in entries:
-        for key, item in entry.items():
-            try:
-                resolved = flatten_labels(item, context)
-            except Unresolved as error:
-                values[key] = error
-                continue
-            if not isinstance(values.get(key), Unresolved):
-                values.setdefault(key, [])
-                values[key] += [label for label in resolved if label not in values[key]]
-    return values
+        return [UnknownMatrix("strategy.matrix is not static")]
+    try:
+        # Matrix directives are case-sensitive; only context property names are folded.
+        include = matrix.get("include", [])
+        exclude = matrix.get("exclude", [])
+        if any(not isinstance(entries, list) or not all(isinstance(entry, dict) for entry in entries)
+               for entries in (include, exclude)):
+            raise Unresolved("matrix include or exclude is not static")
+        axes = matrix_fields({key: values for key, values in matrix.items() if key not in ("include", "exclude")})
+        if any(not isinstance(values, list) for values in axes.values()):
+            raise Unresolved("a matrix axis is not static")
+        if prod(map(len, axes.values())) > MAX_MATRIX_ROWS or len(include) > MAX_MATRIX_ROWS:
+            raise Unresolved("matrix exceeds the row limit")
+        axes = {key: resolve_cell(values, context) for key, values in axes.items()}
+        exclusions = [resolve_cell(matrix_fields(entry), context) for entry in exclude]
+        originals = [dict(zip(axes, cells)) for cells in product(*axes.values())] if axes else []
+        originals = [row for row in originals if not any(
+            entry.keys() <= row.keys() and all(cell_matches(row[key], value) for key, value in entry.items())
+            for entry in exclusions)]
+        rows = [row.copy() for row in originals]
+        for entry in (resolve_cell(matrix_fields(item), context) for item in include):
+            matches = [row for original, row in zip(originals, rows)
+                       if all(cell_matches(original[key], entry[key]) for key in original.keys() & entry.keys())]
+            if matches:
+                for row in matches:
+                    row.update(entry)
+            else:
+                rows.append(entry)
+                if len(rows) > MAX_MATRIX_ROWS:
+                    raise Unresolved("matrix exceeds the row limit")
+        if not rows:
+            raise Unresolved("matrix expands to no rows")
+        # Only an omitted property in an otherwise known matrix can use a fallback.
+        keys = set().union(*rows)
+        return [dict.fromkeys(keys) | row for row in rows]
+    except Unresolved as error:
+        return [UnknownMatrix(str(error))]
 
 
 def runner_problems(runs_on, context):
@@ -271,6 +332,7 @@ class Scan:
         self.subjects = 0
         self.external = 0
         self.findings = []
+        self._reported = set()
 
     def add_repository(self, repo, public, loaders, variables=None, local_repos=None, fetch_remote=None):
         self.repositories += 1
@@ -291,17 +353,24 @@ class Scan:
                 self.check_job(repo, name, job_id, job, context, source, chain)
 
     def report(self, repo, name, chain, job_id, problem):
-        self.findings.append((repo, name, f"{' > '.join([*chain[1:], f'job {job_id}'])}: {problem}"))
+        finding = (repo, name, f"{' > '.join([*chain[1:], f'job {job_id}'])}: {problem}")
+        if finding not in self._reported:
+            self._reported.add(finding)
+            self.findings.append(finding)
 
     def check_job(self, repo, name, job_id, job, context, source, chain):
-        matrix = matrix_values(job, context)
-        job_context = Context(context.variables, context.inputs, matrix)
+        rows = matrix_rows(job, context)
         if "uses" in job:
-            self.follow_reusable(repo, name, job_id, job, job_context, source, chain)
+            for row in rows:
+                job_context = Context(context.variables, context.inputs, row)
+                self.follow_reusable(repo, name, job_id, job, job_context, source, chain)
         elif "runs-on" in job:
-            self.subjects += 1
-            for problem in runner_problems(job["runs-on"], job_context):
-                self.report(repo, name, chain, job_id, problem)
+            if rows:
+                self.subjects += 1
+            for row in rows:
+                job_context = Context(context.variables, context.inputs, row)
+                for problem in runner_problems(job["runs-on"], job_context):
+                    self.report(repo, name, chain, job_id, problem)
         else:
             self.subjects += 1
             self.report(repo, name, chain, job_id, "unresolved runner: job has neither runs-on nor uses")

@@ -1,45 +1,59 @@
 #!/usr/bin/env python3
 # Copyright (c) Cratis. All rights reserved.
 # Licensed under the MIT license. See LICENSE file in the project root for full license information.
-"""Turns a `cratis affected select` report into the outputs the change-detection job publishes.
-
-`run-tests` is true when any test project must run at all, so the test job is skipped when a change reaches none.
-A report that cannot be read counts as "run the tests": a skipped job must never be the result of a failure.
-"""
+"""Validate a CLI selection report before using it to skip work or accept a test run."""
+import argparse
 import json
 import os
+import subprocess
 import sys
 
 
-def outputs(report_path):
+def read_selection(path):
+    with open(path, encoding="utf-8") as handle:
+        report = json.load(handle)
+    projects, everything = report["projects"], report["runEverything"]
+    if not isinstance(projects, list) or not isinstance(everything, bool):
+        raise ValueError("invalid selection report shape")
+    modes = [project["selection"]["mode"] for project in projects]
+    if any(mode not in ("all", "filtered", "skip") for mode in modes):
+        raise ValueError("invalid selection mode")
+    return modes, everything
+
+
+def confirm_empty(cli):
+    result = subprocess.run([cli, "affected", "projects", "--output", "json-compact"],
+                            stdout=subprocess.PIPE, text=True, check=True)
+    projects = json.loads(result.stdout)
+    if not isinstance(projects, list) or any(not isinstance(path, str) or not path for path in projects):
+        raise ValueError("invalid project discovery report")
+    if projects:
+        raise ValueError("discovered test projects missing from the selection report")
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("report")
+    parser.add_argument("cli", help="path to the verified Cratis CLI")
+    parser.add_argument("--verify-run", action="store_true", help="require a usable report from an executed run")
+    args = parser.parse_args()
     try:
-        with open(report_path, encoding="utf-8") as handle:
-            report = json.load(handle)
-        projects = report["projects"]
-        run_tests = any(project["selection"]["mode"] != "skip" for project in projects)
-        return {
-            "run-tests": str(run_tests).lower(),
-            "run-everything": str(bool(report["runEverything"])).lower(),
-            "test-projects": str(sum(1 for project in projects if project["selection"]["mode"] != "skip")),
-        }
-    except (OSError, ValueError, KeyError, TypeError) as error:
-        print(f"::warning title=affected::could not read {report_path}: {error}; running the tests", file=sys.stderr)
-        return {"run-tests": "true", "run-everything": "true", "test-projects": "unknown"}
-
-
-def main(argv):
-    if len(argv) != 2:
-        print("usage: affected-select-outputs.py <selection.json>", file=sys.stderr)
-        return 2
-    values = outputs(argv[1])
-    lines = [f"{key}={value}" for key, value in values.items()]
-    destination = os.environ.get("GITHUB_OUTPUT")
-    if destination:
+        modes, everything = read_selection(args.report)
+        if not modes:
+            confirm_empty(args.cli)
+    except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError):
+        print("::error title=affected-tests::could not validate test selection against project discovery", file=sys.stderr)
+        return 1
+    if args.verify_run:
+        return 0
+    count = sum(mode != "skip" for mode in modes)
+    text = f"run-tests={str(count > 0).lower()}\nrun-everything={str(everything).lower()}\ntest-projects={count}\n"
+    if destination := os.environ.get("GITHUB_OUTPUT"):
         with open(destination, "a", encoding="utf-8") as handle:
-            handle.write("\n".join(lines) + "\n")
-    print("\n".join(lines))
+            handle.write(text)
+    print(text, end="")
     return 0
 
 
 if __name__ == "__main__":
-    sys.exit(main(sys.argv))
+    sys.exit(main())

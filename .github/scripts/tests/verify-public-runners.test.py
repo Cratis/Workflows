@@ -115,6 +115,112 @@ class LiteralTests(unittest.TestCase):
         self.assertEqual((result.repositories, result.private, result.subjects, result.findings), (1, 1, 0, []))
 
 
+class MatrixRowTests(unittest.TestCase):
+    def check_matrix(self, matrix, reusable=False, label="matrix.runner", fallback="cratis-arc", expression=None):
+        expression = expression or "${{ " + label + " || '" + fallback + "' }}"
+        caller = "on: pull_request\njobs:\n  check:\n    strategy:\n      matrix:\n" + matrix
+        callee = ("on:\n  workflow_call:\n    inputs:\n      runner:\n        type: string\n"
+                  "jobs:\n  verify:\n    runs-on: ${{ inputs.runner }}\n")
+        if reusable:
+            caller += "    uses: ./.github/workflows/gate.yml\n    with:\n      runner: " + expression + "\n"
+        else:
+            caller += "    runs-on: " + expression + "\n"
+        result = checker.Scan()
+        result.add_repository("Fixture", True, {"ci.yml": lambda: caller, "gate.yml": lambda: callee})
+        return [message for _, _, message in result.findings]
+
+    def test_missing_override_uses_fallback_in_each_caller_row(self):
+        matrix = "        include:\n          - runner: ubuntu-latest\n          - kind: fallback\n"
+        for reusable in (False, True):
+            with self.subTest(reusable=reusable):
+                findings = self.check_matrix(matrix + "          - kind: second-fallback\n", reusable)
+                self.assertEqual(len(findings), 1)
+                self.assertIn("self-hosted label 'cratis-arc'", findings[0])
+                self.assertEqual(self.check_matrix(matrix + "            runner: windows-latest\n", reusable), [])
+
+    def test_exclude_then_include_respects_original_axes(self):
+        matrix = ("        kind: [verify, extras]\n        os: [ubuntu-latest, cratis-arc]\n"
+                  "        exclude:\n          - os: cratis-arc\n"
+                  "        include:\n          - runner: ubuntu-latest\n"
+                  "          - kind: extras\n            runner: windows-latest\n")
+        self.assertEqual(self.check_matrix(matrix, label="matrix.os"), [])
+        self.assertEqual(self.check_matrix(matrix), [])
+        extra = "          - kind: standalone\n            os: cratis-arc\n"
+        self.assertIn("self-hosted label", self.check_matrix(matrix + extra, label="matrix.os")[0])
+
+    def test_mixed_case_runner_keys_resolve_before_using_the_hosted_fallback(self):
+        cases = (("        runner: [cratis-arc]\n", "matrix.RUNNER"),
+                 ("        include:\n          - Runner: cratis-arc\n", "matrix.runner"))
+        for matrix, label in cases:
+            for reusable in (False, True):
+                with self.subTest(matrix=matrix, label=label, reusable=reusable):
+                    bad = self.check_matrix(matrix, reusable, label, fallback="ubuntu-latest")
+                    self.assertEqual(len(bad), 1)
+                    self.assertIn("self-hosted label", bad[0])
+                    good = self.check_matrix(matrix.replace("cratis-arc", "windows-latest"), reusable, label,
+                                             fallback="ubuntu-latest")
+                    self.assertEqual(good, [])
+
+    def test_include_and_exclude_use_the_same_key_identity(self):
+        matrix = ("        Runner: [ubuntu-latest, cratis-arc]\n"
+                  "        exclude:\n          - RUNNER: cratis-arc\n"
+                  "        include:\n          - runner: ubuntu-latest\n            hosted: windows-latest\n")
+        self.assertEqual(self.check_matrix(matrix), [])
+        self.assertEqual(self.check_matrix(matrix, label="matrix.HOSTED"), [])
+
+    def test_case_variant_directives_are_axes(self):
+        cases = (
+            ("        runner: [ubuntu-latest, cratis-arc]\n        Exclude: [{runner: cratis-arc}]\n",
+             "${{ matrix.runner }}", "self-hosted label 'cratis-arc'"),
+            ("        Include: [{runner: ubuntu-latest}]\n",
+             "${{ matrix.runner || 'cratis-arc' }}", "unresolved runner"),
+        )
+        for matrix, expression, reason in cases:
+            for reusable in (False, True):
+                with self.subTest(matrix=matrix, reusable=reusable):
+                    findings = self.check_matrix(matrix, reusable, expression=expression)
+                    self.assertEqual(len(findings), 1)
+                    self.assertIn(reason, findings[0])
+
+    def test_case_variant_axis_can_be_used_alongside_an_exact_directive(self):
+        matrix = ("        Include: [windows-latest, ubuntu-latest]\n"
+                  "        include:\n          - INCLUDE: ubuntu-latest\n            label: macos-latest\n")
+        self.assertEqual(self.check_matrix(matrix, expression="${{ matrix.include }}"), [])
+
+    def test_ambiguous_keys_and_undeclared_properties_are_unresolved(self):
+        cases = ("        os: [ubuntu-latest]\n",
+                 "        runner: [ubuntu-latest]\n        Runner: [cratis-arc]\n",
+                 "        include:\n          - runner: ubuntu-latest\n            Runner: cratis-arc\n",
+                 "        runner: [ubuntu-latest]\n        exclude:\n"
+                 "          - runner: cratis-arc\n            Runner: ubuntu-latest\n")
+        for matrix in cases:
+            with self.subTest(matrix=matrix):
+                findings = self.check_matrix(matrix, fallback="ubuntu-latest")
+                self.assertEqual(len(findings), 1)
+                self.assertIn("unresolved runner", findings[0])
+
+    def test_empty_matrix_shapes_do_not_hide_literal_runners(self):
+        for matrix in ("        {}\n", "        os: []\n", "        exclude: [{os: ubuntu-latest}]\n"):
+            for reusable in (False, True):
+                with self.subTest(matrix=matrix, reusable=reusable):
+                    findings = self.check_matrix(matrix, reusable, expression="cratis-arc")
+                    self.assertEqual(len(findings), 1)
+                    self.assertIn("self-hosted label", findings[0])
+
+    def test_unknown_matrix_rows_are_not_treated_as_empty(self):
+        matrix = ("        include:\n          - runner: ubuntu-latest\n"
+                  "          - runner: ${{ github.event.repository.name }}\n")
+        for reusable in (False, True):
+            findings = self.check_matrix(matrix, reusable)
+            self.assertEqual(len(findings), 1)
+            self.assertIn("unresolved runner", findings[0])
+            self.assertNotIn("self-hosted label", findings[0])
+
+    def test_oversized_matrix_is_not_silently_truncated(self):
+        matrix = "        runner: [" + ", ".join(["ubuntu-latest"] * 256 + ["cratis-arc"]) + "]\n"
+        self.assertIn("unresolved runner", self.check_matrix(matrix)[0])
+
+
 class ExpressionTests(unittest.TestCase):
     def test_vars_and_inputs_fallback_to_self_hosted_fail(self):
         self.assertEqual(files_of(scan("vars-fallback")), ["ci.yml"])

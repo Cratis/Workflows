@@ -209,13 +209,14 @@ jobs:
           fi
           args=(--from "$base_sha" --to HEAD --mode pr --level project --no-discovery --report-directory "$RUNNER_TEMP/affected-detect")
           # A selection that cannot be computed must never skip the tests.
+          rm -f -- "$RUNNER_TEMP/affected-detect/selection.json"
           if ! "$CLI_PATH/cratis" affected select "${args[@]}"; then
             echo "::warning title=affected-tests::selection failed; running the tests"
             echo "run-tests=true" >> "$GITHUB_OUTPUT"
             exit 0
           fi
           echo "base-sha=$base_sha" >> "$GITHUB_OUTPUT"
-          python3 "$SCRIPTS/affected-select-outputs.py" "$RUNNER_TEMP/affected-detect/selection.json"
+          python3 "$SCRIPTS/affected-select-outputs.py" "$RUNNER_TEMP/affected-detect/selection.json" "$CLI_PATH/cratis"
 
       - name: List the test projects of the merge-time job
         id: projects
@@ -290,6 +291,7 @@ jobs:
         env:
           MODE: ${{ needs.detect.outputs.mode }}
           CLI_PATH: ${{ steps.cli.outputs.path }}
+          SCRIPTS: ${{ github.workspace }}/.cratis-workflows/.github/scripts
           BASE_SHA: ${{ needs.detect.outputs.base-sha }}
           LEVEL: ${{ inputs.level }}
           CONFIGURATION: ${{ inputs.configuration }}
@@ -316,7 +318,10 @@ jobs:
           if [ "$FORCE_ALL" = true ]; then
             args+=(--run-all)
           fi
+          report="$RUNNER_TEMP/affected-report/selection.json"
+          rm -f -- "$report"
           "$CLI_PATH/cratis" affected run "${args[@]}"
+          python3 "$SCRIPTS/affected-select-outputs.py" "$report" "$CLI_PATH/cratis" --verify-run
 
       - name: Upload the selection report and results
         if: always()
@@ -367,6 +372,7 @@ jobs:
           dotnet-version: ${{ inputs.dotnet-version }}
 
       - uses: ./.cratis-workflows/.github/actions/affected-cli # zizmor: ignore[self-repository] a different repository, checked out at the trusted ref
+        id: cli
         with:
           version: ${{ inputs.cli-version }}
           sdk-version: ${{ steps.setup-dotnet.outputs.dotnet-version }}
@@ -399,6 +405,8 @@ jobs:
 
       - name: Run every test with coverage attribution
         env:
+          CLI_PATH: ${{ steps.cli.outputs.path }}
+          SCRIPTS: ${{ github.workspace }}/.cratis-workflows/.github/scripts
           CONFIGURATION: ${{ inputs.configuration }}
           FRAMEWORK: ${{ inputs.framework }}
           COLLECTOR: ${{ inputs.collector }}
@@ -420,7 +428,10 @@ jobs:
           if [ -n "$PROJECT" ]; then
             args+=(--projects "$PROJECT")
           fi
-          cratis affected run "${args[@]}"
+          report="$RUNNER_TEMP/affected-report/selection.json"
+          rm -f -- "$report"
+          "$CLI_PATH/cratis" affected run "${args[@]}"
+          python3 "$SCRIPTS/affected-select-outputs.py" "$report" "$CLI_PATH/cratis" --verify-run
 
       # Also after a failed run: only the maps of projects whose tests passed were written, and they stay valid.
       - name: Commit the coverage maps

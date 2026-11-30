@@ -2041,6 +2041,10 @@ jobs:
   publish:
     needs: update
     if: needs.update.outputs.changed == 'true'
+    concurrency:
+      # Only PR publishers share a lock, including the initial listing and reconciliation.
+      group: ${{ inputs.publication-mode == 'pull-request' && format('cratis-package-publish-pr-{0}', github.repository) || format('cratis-package-publish-direct-{0}-{1}', github.run_id, github.run_attempt) }}
+      queue: max
     runs-on: ${{ inputs.runs-on }}
     timeout-minutes: 60
     steps:
@@ -2392,21 +2396,21 @@ jobs:
       - name: Commit and push changes
         if: inputs.publication-mode == 'direct'
         shell: bash
+        env:
+          EXPECTED_BASE: ${{ needs.update.outputs.base }}
+          BASE_BRANCH: ${{ needs.update.outputs.base_branch }}
+          CANDIDATE_COMMIT: ${{ needs.update.outputs.commit }}
         run: |
           set -euo pipefail
-          # The frozen direct-mode commit was built and transferred by update.
-          # The default branch can move between checkout and push - especially while
-          # many repositories run this workflow around the same time. A plain push then
-          # fails with a non-fast-forward rejection, losing the whole update run. Rebase
-          # the update commit onto the current tip and retry a bounded number of times;
-          # the CI that runs on the pushed commit remains the safety net for the merged
-          # result.
-          branch=$(git rev-parse --abbrev-ref HEAD)
-          for attempt in 1 2 3; do
-            if git push origin HEAD; then
-              exit 0
-            fi
-            echo "Push rejected (attempt ${attempt}/3); rebasing onto latest ${branch} and retrying."
-            git pull --rebase origin "${branch}"
-          done
-          git push origin HEAD
+          ref="refs/heads/$BASE_BRANCH"
+          git check-ref-format "$ref"
+          test "$(git rev-parse HEAD)" = "$CANDIDATE_COMMIT"
+          tip=$(git ls-remote --exit-code origin "$ref")
+          if [ "$tip" != "$EXPECTED_BASE"$'\t'"$ref" ]; then
+            echo "::error::The target branch moved. Start a fresh package update run to rebuild from the current tip."
+            exit 1
+          fi
+          if ! git push origin "$CANDIDATE_COMMIT:$ref"; then
+            echo "::error::The validated commit was not published. Check the target branch and start a fresh package update run."
+            exit 1
+          fi

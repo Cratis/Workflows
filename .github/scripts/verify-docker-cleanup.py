@@ -8,11 +8,14 @@ job still removes containers that parallel steps or Testcontainers in the same j
 (Cratis/StudioIssues#905: containers vanished mid-run and specs failed with `No such container`).
 A cleanup must carry `--filter label=...` so it only touches what the run created.
 
-The scan is textual (by logical line, after joining `\\` continuations), not a YAML or shell parse.
+The shell scan is textual (by logical line after joining `\\` continuations). In Actions YAML,
+it scans the YAML source and, when PyYAML is available, also decodes run steps. Folded run bodies
+are checked as decoded shell, not as separate YAML source lines.
 
 Exit codes: 0 ran clean, 1 found violations, 2 could not run.
 """
 import argparse
+from collections import Counter
 import json
 import os
 import re
@@ -20,6 +23,11 @@ import subprocess
 import sys
 import tempfile
 from pathlib import Path
+
+try:
+    import yaml
+except ImportError:  # Keep the physical-line scan on runners without PyYAML.
+    yaml = None
 
 OWNER = "Cratis"
 SCRIPT_SUFFIXES = (".sh", ".bash", ".ps1", ".py", ".mjs", ".js", ".ts", ".cs")
@@ -101,9 +109,104 @@ def line_violations(line):
     return reasons
 
 
+def actions_yaml(relative):
+    parts = relative.lower().split("/")
+    if parts[:2] == [".github", "workflows"] and len(parts) == 3 and parts[-1].endswith((".yml", ".yaml")):
+        return "workflow"
+    if parts[:2] == [".github", "actions"] and parts[-1] in ("action.yml", "action.yaml"):
+        return "action"
+    return None
+
+
+def fields(node):
+    if isinstance(node, yaml.MappingNode):
+        return {key.value: value for key, value in node.value if isinstance(key, yaml.ScalarNode)}
+    return {}
+
+
+def action_steps(relative, text, kind):
+    try:
+        document = yaml.compose(text, Loader=yaml.SafeLoader)
+    except yaml.YAMLError as error:
+        raise CouldNotRun(f"{relative}: could not parse Actions YAML: {error}") from error
+    if not isinstance(document, yaml.MappingNode):
+        raise CouldNotRun(f"{relative}: Actions YAML is not a mapping")
+    root = fields(document)
+    if kind == "workflow":
+        owners = fields(root.get("jobs")).values()
+    else:
+        owners = [root.get("runs")]
+    for owner in owners:
+        steps = fields(owner).get("steps")
+        if not isinstance(steps, yaml.SequenceNode):
+            continue
+        yield from steps.value
+
+
+def decoded_runs(relative, steps):
+    for step in steps:
+        if not isinstance(step, yaml.MappingNode):
+            continue
+        entry = next(((key, value) for key, value in reversed(step.value)
+                      if isinstance(key, yaml.ScalarNode) and key.value == "run"), None)
+        if entry is None:
+            continue
+        key, run = entry
+        if not isinstance(run, yaml.ScalarNode) or run.tag != "tag:yaml.org,2002:str":
+            raise CouldNotRun(f"{relative}:{run.start_mark.line + 1}: run is not a string")
+        yield key, run
+
+
+def physical_source(text, steps, runs):
+    """Keep source coverage outside recognized folded run bodies and simple step names."""
+    lines = text.splitlines(keepends=True)
+    for key, run in runs:
+        # A previous scalar referenced by an alias can belong to another YAML surface.
+        if run.style == ">" and key.end_mark.index <= run.start_mark.index:
+            start, end = run.start_mark, run.end_mark
+            first, stop = start.line + 1, end.line + bool(end.column)
+            lines[first:stop] = ["\n"] * (stop - first)
+    for step in steps:
+        name = fields(step).get("name")
+        if not isinstance(name, yaml.ScalarNode):
+            continue
+        start, end = name.start_mark, name.end_mark
+        if start.line == end.line and re.fullmatch(r"\s*(?:-\s+)?name:\s*", lines[start.line][:start.column]):
+            line = lines[start.line]
+            # Do not mask anchor definitions used by other keys or a physical continuation.
+            if not line[start.column:].startswith("&") and not line.rstrip().endswith("\\"):
+                lines[start.line] = line[:start.column] + " " * (end.column - start.column) + line[end.column:]
+    return "".join(lines)
+
+
 def scan_text(relative, text):
-    return [(number, reason) for number, line in logical_lines(text, uses_slash_comments(relative))
-            for reason in line_violations(line)]
+    kind = actions_yaml(relative)
+    steps = list(action_steps(relative, text, kind)) if kind and yaml is not None else []
+    runs = list(decoded_runs(relative, steps))
+    source = physical_source(text, steps, runs) if steps else text
+    physical = [(number, reason) for number, line in logical_lines(source, uses_slash_comments(relative))
+                for reason in line_violations(line)]
+    if not steps:
+        return physical
+
+    decoded = []
+    for _, run in runs:
+        start, end = run.start_mark, run.end_mark
+        first = start.line + 1
+        last = end.line + bool(end.column)
+        seen = Counter((line if run.style == "|" else first, reason)
+                       for line, reason in physical if first <= line <= last)
+        for number, line in logical_lines(run.value, False):
+            # Folded and quoted values can discard physical boundaries. Anchor them to
+            # the scalar, but pair physical hits across its span to avoid double reporting.
+            source_line = first + number if run.style == "|" else first
+            for reason in line_violations(line):
+                hit = (source_line, reason)
+                if seen[hit]:
+                    seen[hit] -= 1
+                else:
+                    decoded.append(hit)
+    return sorted(physical + decoded, key=lambda finding: finding[0])
 
 
 def subject_files(root, excluded=()):
@@ -129,6 +232,7 @@ class Scan:
         self.files = 0
         self.violations = []  # (repo, path, line, reason)
         self.allowlist_used = set()
+        self.warned_about_yaml = False
 
     def add_directory(self, root, repo, excluded=()):
         if not Path(root).is_dir():
@@ -138,8 +242,15 @@ class Scan:
         for relative, path in subject_files(root, excluded):
             self.files += 1
             try:
-                text = path.read_text(encoding="utf-8", errors="replace")
-            except OSError as error:
+                errors = "replace"
+                if actions_yaml(relative):
+                    if yaml is not None:
+                        errors = "strict"
+                    elif not self.warned_about_yaml:
+                        print("::warning::PyYAML is unavailable; folded run commands were not decoded.")
+                        self.warned_about_yaml = True
+                text = path.read_text(encoding="utf-8", errors=errors)
+            except (OSError, UnicodeError) as error:
                 raise CouldNotRun(f"{repo}:{relative}: {error}") from error
             found = scan_text(relative, text)
             if found and (repo, relative) in allowed:
