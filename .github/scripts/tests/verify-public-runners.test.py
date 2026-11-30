@@ -116,8 +116,8 @@ class LiteralTests(unittest.TestCase):
 
 
 class MatrixRowTests(unittest.TestCase):
-    def check_matrix(self, matrix, reusable=False, label="matrix.runner"):
-        expression = "${{ " + label + " || 'cratis-arc' }}"
+    def check_matrix(self, matrix, reusable=False, label="matrix.runner", fallback="cratis-arc", expression=None):
+        expression = expression or "${{ " + label + " || '" + fallback + "' }}"
         caller = "on: pull_request\njobs:\n  check:\n    strategy:\n      matrix:\n" + matrix
         callee = ("on:\n  workflow_call:\n    inputs:\n      runner:\n        type: string\n"
                   "jobs:\n  verify:\n    runs-on: ${{ inputs.runner }}\n")
@@ -147,6 +147,46 @@ class MatrixRowTests(unittest.TestCase):
         self.assertEqual(self.check_matrix(matrix), [])
         extra = "          - kind: standalone\n            os: cratis-arc\n"
         self.assertIn("self-hosted label", self.check_matrix(matrix + extra, label="matrix.os")[0])
+
+    def test_mixed_case_runner_keys_resolve_before_using_the_hosted_fallback(self):
+        cases = (("        runner: [cratis-arc]\n", "matrix.RUNNER"),
+                 ("        include:\n          - Runner: cratis-arc\n", "matrix.runner"))
+        for matrix, label in cases:
+            for reusable in (False, True):
+                with self.subTest(matrix=matrix, label=label, reusable=reusable):
+                    bad = self.check_matrix(matrix, reusable, label, fallback="ubuntu-latest")
+                    self.assertEqual(len(bad), 1)
+                    self.assertIn("self-hosted label", bad[0])
+                    good = self.check_matrix(matrix.replace("cratis-arc", "windows-latest"), reusable, label,
+                                             fallback="ubuntu-latest")
+                    self.assertEqual(good, [])
+
+    def test_include_and_exclude_use_the_same_key_identity(self):
+        matrix = ("        Runner: [ubuntu-latest, cratis-arc]\n"
+                  "        exclude:\n          - RUNNER: cratis-arc\n"
+                  "        include:\n          - runner: ubuntu-latest\n            hosted: windows-latest\n")
+        self.assertEqual(self.check_matrix(matrix), [])
+        self.assertEqual(self.check_matrix(matrix, label="matrix.HOSTED"), [])
+
+    def test_ambiguous_keys_and_undeclared_properties_are_unresolved(self):
+        cases = ("        os: [ubuntu-latest]\n",
+                 "        runner: [ubuntu-latest]\n        Runner: [cratis-arc]\n",
+                 "        include:\n          - runner: ubuntu-latest\n            Runner: cratis-arc\n",
+                 "        runner: [ubuntu-latest]\n        exclude:\n"
+                 "          - runner: cratis-arc\n            Runner: ubuntu-latest\n")
+        for matrix in cases:
+            with self.subTest(matrix=matrix):
+                findings = self.check_matrix(matrix, fallback="ubuntu-latest")
+                self.assertEqual(len(findings), 1)
+                self.assertIn("unresolved runner", findings[0])
+
+    def test_empty_matrix_shapes_do_not_hide_literal_runners(self):
+        for matrix in ("        {}\n", "        os: []\n", "        exclude: [{os: ubuntu-latest}]\n"):
+            for reusable in (False, True):
+                with self.subTest(matrix=matrix, reusable=reusable):
+                    findings = self.check_matrix(matrix, reusable, expression="cratis-arc")
+                    self.assertEqual(len(findings), 1)
+                    self.assertIn("self-hosted label", findings[0])
 
     def test_unknown_matrix_rows_are_not_treated_as_empty(self):
         matrix = ("        include:\n          - runner: ubuntu-latest\n"

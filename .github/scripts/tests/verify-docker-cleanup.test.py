@@ -136,6 +136,25 @@ class ActionsYamlTests(unittest.TestCase):
         content = "jobs:\n  job:\n    steps:\n      - name: " + d("system prune -af\n") + "        run: echo ok\n"
         self.assertEqual(checker.scan_text(".github/workflows/ci.yml", content), [])
 
+    def test_other_command_bearing_values_keep_the_legacy_scan(self):
+        workflow = "\n".join([
+            "jobs:", "  reusable:", "    uses: ./.github/workflows/reusable.yml", "    with:",
+            "      prepare-command: " + d("container prune -f"),
+            "  job:", "    env:", "      CLEAN: " + d("system prune -af"),
+            "    steps:", "      - uses: actions/github-script@v7", "        with:", "          script: |",
+            "            console.log('" + d("image prune -f") + "');",
+        ])
+        path = ".github/workflows/ci.yml"
+        self.assertEqual(checker.scan_text(path, workflow), [(5, PRUNE), (8, PRUNE), (13, PRUNE)])
+        scoped = workflow.replace("prune -", "prune --filter label=run=1 -")
+        self.assertEqual(checker.scan_text(path, scoped), [])
+
+    def test_run_hit_is_only_counted_once_when_both_scans_find_it(self):
+        for scalar, line in (("", 4), (" |\n          ", 5), (" >-\n          ", 5)):
+            with self.subTest(scalar=scalar):
+                body = "jobs:\n  job:\n    steps:\n      - run:" + (scalar or " ") + d("system prune -af\n")
+                self.assertEqual(checker.scan_text(".github/workflows/ci.yml", body), [(line, PRUNE)])
+
     def test_missing_yaml_warns_once_and_keeps_physical_line_scan(self):
         with tempfile.TemporaryDirectory() as directory:
             workflows = Path(directory) / ".github/workflows"

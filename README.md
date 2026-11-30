@@ -803,6 +803,11 @@ the caller's even when the job never runs, but the pull request and nightly jobs
 Secret `map-token` (optional) is a token that may push to the default branch. Repositories whose branch protection
 blocks the workflow token need a bypass identity for it, as `PAT_WORKFLOWS` is one. It falls back to the workflow token.
 
+An empty selection is checked independently with `cratis affected projects` (available in `Cratis.Cli` 3.152.0 and later).
+Use a pin with that command for repositories without test projects. The workflow fails if it cannot confirm an empty selection.
+Keep the workflow revision and `workflows-ref` compatible when pinning them separately: the selection helper takes the
+verified CLI path as its second argument.
+
 A caller that runs on a push to the default branch should ignore the map folder with `paths-ignore: [".cratis/affected/maps/**"]`,
 so the commit of the maps does not start another full run.
 
@@ -827,7 +832,7 @@ jobs:
       contents: write # the merge-time run commits the coverage maps
       packages: read # the jobs restore Cratis packages from GitHub Packages
     with:
-      cli-version: 3.150.0
+      cli-version: 3.152.0
       level: project
     secrets:
       map-token: ${{ secrets.PAT_WORKFLOWS }}

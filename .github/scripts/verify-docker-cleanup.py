@@ -9,11 +9,12 @@ job still removes containers that parallel steps or Testcontainers in the same j
 A cleanup must carry `--filter label=...` so it only touches what the run created.
 
 The shell scan is textual (by logical line after joining `\\` continuations). In Actions YAML,
-it scans the decoded run steps when PyYAML is available, otherwise it scans the YAML source.
+it scans the YAML source and, when PyYAML is available, also decodes run steps.
 
 Exit codes: 0 ran clean, 1 found violations, 2 could not run.
 """
 import argparse
+from collections import Counter
 import json
 import os
 import re
@@ -122,7 +123,7 @@ def fields(node):
     return {}
 
 
-def run_steps(relative, text, kind):
+def action_steps(relative, text, kind):
     try:
         document = yaml.compose(text, Loader=yaml.SafeLoader)
     except yaml.YAMLError as error:
@@ -138,29 +139,62 @@ def run_steps(relative, text, kind):
         steps = fields(owner).get("steps")
         if not isinstance(steps, yaml.SequenceNode):
             continue
-        for step in steps.value:
-            run = fields(step).get("run")
-            if run is None:
-                continue
-            if not isinstance(run, yaml.ScalarNode) or run.tag != "tag:yaml.org,2002:str":
-                raise CouldNotRun(f"{relative}:{run.start_mark.line + 1}: run is not a string")
-            yield run
+        yield from steps.value
+
+
+def decoded_runs(relative, steps):
+    for step in steps:
+        run = fields(step).get("run")
+        if run is None:
+            continue
+        if not isinstance(run, yaml.ScalarNode) or run.tag != "tag:yaml.org,2002:str":
+            raise CouldNotRun(f"{relative}:{run.start_mark.line + 1}: run is not a string")
+        yield run
+
+
+def without_inline_step_names(text, steps):
+    """Ignore simple display-only names without hiding other values on the same line."""
+    lines = text.splitlines(keepends=True)
+    for step in steps:
+        name = fields(step).get("name")
+        if not isinstance(name, yaml.ScalarNode):
+            continue
+        start, end = name.start_mark, name.end_mark
+        if start.line == end.line and re.fullmatch(r"\s*(?:-\s+)?name:\s*", lines[start.line][:start.column]):
+            line = lines[start.line]
+            # Do not mask anchor definitions used by other keys or a physical continuation.
+            if not line[start.column:].startswith("&") and not line.rstrip().endswith("\\"):
+                lines[start.line] = line[:start.column] + " " * (end.column - start.column) + line[end.column:]
+    return "".join(lines)
 
 
 def scan_text(relative, text):
     kind = actions_yaml(relative)
-    if kind and yaml is not None:
-        findings = []
-        for run in run_steps(relative, text, kind):
-            start = run.start_mark.line + 1
-            for number, line in logical_lines(run.value, False):
-                # Folding (and quoted-scalar escapes) can discard physical line boundaries.
-                # For those scalars, point to the run scalar rather than guessing an offset.
-                source_line = start + number if run.style == "|" else start
-                findings.extend((source_line, reason) for reason in line_violations(line))
-        return findings
-    return [(number, reason) for number, line in logical_lines(text, uses_slash_comments(relative))
-            for reason in line_violations(line)]
+    steps = list(action_steps(relative, text, kind)) if kind and yaml is not None else []
+    source = without_inline_step_names(text, steps) if steps else text
+    physical = [(number, reason) for number, line in logical_lines(source, uses_slash_comments(relative))
+                for reason in line_violations(line)]
+    if not steps:
+        return physical
+
+    decoded = []
+    for run in decoded_runs(relative, steps):
+        start, end = run.start_mark, run.end_mark
+        first = start.line + 1
+        last = end.line + bool(end.column)
+        seen = Counter((line if run.style == "|" else first, reason)
+                       for line, reason in physical if first <= line <= last)
+        for number, line in logical_lines(run.value, False):
+            # Folded and quoted values can discard physical boundaries. Anchor them to
+            # the scalar, but pair physical hits across its span to avoid double reporting.
+            source_line = first + number if run.style == "|" else first
+            for reason in line_violations(line):
+                hit = (source_line, reason)
+                if seen[hit]:
+                    seen[hit] -= 1
+                else:
+                    decoded.append(hit)
+    return sorted(physical + decoded, key=lambda finding: finding[0])
 
 
 def subject_files(root, excluded=()):

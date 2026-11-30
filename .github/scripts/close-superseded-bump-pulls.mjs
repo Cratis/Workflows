@@ -134,7 +134,7 @@ function receipts(comments) {
 async function revalidate(api, action, options, state) {
     const pull = await api.getPull(action.number);
     const replacement = await api.getPull(action.supersededBy);
-    return pull.state === state && (state !== 'closed' || pull.merged === false) && replacement.state === 'open' &&
+    return pull.state === state && (state !== 'closed' || pull.merged === false) && (replacement.state === 'open' || (state === 'closed' && replacement.merged === true)) &&
         !dependabot(pull) && !dependabot(replacement) && !keptOpen(pull) &&
         trusted(pull, options) && trusted(replacement, options) && supersedes(replacement, pull) &&
         sameIdentity(pull, action.head) && sameIdentity(replacement, action.replacement) &&
@@ -143,7 +143,7 @@ async function revalidate(api, action, options, state) {
 
 async function deleteIfEligible(api, action, options, log) {
     const [, repo, , ref, sha] = action.head;
-    const otherUsers = (await api.listPulls('open')).some(pull => pull.head.ref === ref &&
+    const otherUsers = (await api.listPulls('open', ref)).some(pull => pull.head.ref === ref &&
         pull.head.repo?.full_name.toLowerCase() === repo.toLowerCase());
     if (otherUsers || !await revalidate(api, action, options, 'closed')) {
         log(`Leaving the branch for #${action.number} unchanged: eligibility changed.`);
@@ -154,23 +154,60 @@ async function deleteIfEligible(api, action, options, log) {
     }
 }
 
+function eventsSince(events, timestamp) {
+    return events.filter(event => !(Date.parse(event.created_at) < timestamp));
+}
+
+async function retryableReceipt(api, action, previous) {
+    if (previous.length !== 1 || marker(previous[0]) !== marker(action)) return false;
+    const since = Date.parse(previous[0].createdAt);
+    return Number.isFinite(since) && !eventsSince(await api.listEvents(action.number), since).some(event =>
+        ['closed', 'reopened', 'head_ref_deleted', 'head_ref_restored'].includes(event.event));
+}
+
 async function corroborateReceipt(api, pull, previous) {
     const [receipt] = previous;
     const since = Date.parse(receipt.createdAt);
     const closedAt = Date.parse(pull.closed_at);
     if (previous.length !== 1 || !sameIdentity(pull, receipt.head) ||
         !Number.isFinite(since) || !(closedAt >= since)) return false;
-    const events = (await api.listEvents(pull.number)).filter(event => !(Date.parse(event.created_at) < since));
+    const events = eventsSince(await api.listEvents(pull.number), since);
     const closes = events.filter(event => event.event === 'closed');
     return closes.length === 1 && isWorkflowBot(closes[0].actor) && Date.parse(closes[0].created_at) === closedAt &&
         !events.some(event => ['reopened', 'head_ref_deleted', 'head_ref_restored'].includes(event.event));
 }
 
-export async function run({ api, repository, authors, branchPrefixes, dryRun = false, log = console.log }) {
+async function recoverBranches(api, options, processed, dryRun, log) {
+    for (const { ref, sha } of await api.listBranchHeads(words(options.branchPrefixes))) {
+        let confirmed;
+        for await (const pull of api.pullPages('closed', ref)) {
+            if (processed.has(pull.number) || pull.state !== 'closed' || pull.merged_at !== null ||
+                pull.head.ref !== ref || pull.head.sha !== sha || dependabot(pull) ||
+                !trusted(pull, options) || keptOpen(pull)) continue;
+            const previous = receipts(await api.listComments(pull.number));
+            if (!previous.length) continue;
+            if (!await corroborateReceipt(api, pull, previous)) {
+                log(`Leaving the branch for #${pull.number} unchanged: cleanup receipt could not be confirmed.`);
+                continue;
+            }
+            if (confirmed) {
+                log(`Leaving the branch for #${pull.number} unchanged: more than one cleanup receipt matches.`);
+                confirmed = undefined;
+                break;
+            }
+            [confirmed] = previous;
+        }
+        if (confirmed) {
+            log(`Found a cleanup receipt for #${confirmed.number}.`);
+            if (!dryRun) await deleteIfEligible(api, confirmed, options, log);
+        }
+    }
+}
+
+export async function run({ api, repository, authors, branchPrefixes = 'align-versions/', dryRun = false, log = console.log }) {
     const options = { repository, authors, branchPrefixes };
     const actions = planActions(await api.listPulls('open'), options);
-    // Snapshot recovery candidates before doing any closes in this run.
-    const closed = await api.listPulls('closed');
+    const processed = new Set();
     for (const action of actions) {
         const comments = await api.listComments(action.number);
         const previous = receipts(comments);
@@ -181,30 +218,23 @@ export async function run({ api, repository, authors, branchPrefixes, dryRun = f
             if (action.comment) await api.comment(action.number, action.body);
             continue;
         }
-        if (previous.length || !await revalidate(api, action, options, 'open')) {
-            log(`Leaving #${action.number} unchanged: eligibility changed or cleanup was previously attempted.`);
+        const matching = previous.length && await retryableReceipt(api, action, previous);
+        if ((previous.length && !matching) || !await revalidate(api, action, options, 'open')) {
+            log(`Leaving #${action.number} unchanged: the current eligibility or cleanup receipt could not be confirmed.`);
             continue;
         }
-        await api.comment(action.number, `${action.body}\n<!-- ${marker(action)} -->`);
-        if (!await revalidate(api, action, options, 'open')) {
-            log(`Leaving #${action.number} unchanged: eligibility changed.`);
-            continue;
+        if (!matching) {
+            await api.comment(action.number, `${action.body}\n<!-- ${marker(action)} -->`);
+            if (!await revalidate(api, action, options, 'open')) {
+                log(`Leaving #${action.number} unchanged: eligibility changed.`);
+                continue;
+            }
         }
         await api.close(action.number);
+        processed.add(action.number);
         await deleteIfEligible(api, action, options, log);
     }
-    for (const pull of closed) {
-        if (pull.merged_at !== null || dependabot(pull) || !trusted(pull, options) || keptOpen(pull)) continue;
-        const previous = receipts(await api.listComments(pull.number));
-        if (!previous.length) continue;
-        const [receipt] = previous;
-        if (!await corroborateReceipt(api, pull, previous)) {
-            log(`Leaving the branch for #${pull.number} unchanged: cleanup receipt could not be confirmed.`);
-            continue;
-        }
-        log(`Found a cleanup receipt for #${pull.number}.`);
-        if (!dryRun) await deleteIfEligible(api, receipt, options, log);
-    }
+    await recoverBranches(api, options, processed, dryRun, log);
     return actions;
 }
 
@@ -246,22 +276,61 @@ export function deleteWithLease(url, branch, sha, config = {}) {
     }
 }
 
+const pageSize = 25;
+const maxBuffer = 8 * 1024 * 1024;
+const actorFields = '{login, id}';
+const pullFields = `{number, title, state, created_at, closed_at, merged_at, merged, user: (.user | ${actorFields}),
+    labels: [.labels[] | {name}], base: {ref: .base.ref},
+    head: {ref: .head.ref, sha: .head.sha, repo: (.head.repo | if . == null then null else {full_name} end)}}`;
+
 export function githubApi(repository) {
     const endpoint = `repos/${repository}`;
-    function request(method, path, body, paginate = false) {
+    const owner = repository.split('/')[0];
+    function request(method, path, body, projection) {
         const args = ['api', '--method', method, path];
-        if (paginate) args.push('--paginate', '--slurp');
+        if (projection) args.push('--jq', projection);
         if (body) args.push('--input', '-');
-        const output = execFileSync('gh', args, { encoding: 'utf8', input: body ? JSON.stringify(body) : undefined });
+        const output = execFileSync('gh', args, { encoding: 'utf8', maxBuffer, input: body ? JSON.stringify(body) : undefined });
         return output.trim() ? JSON.parse(output) : null;
     }
+    function* pages(path, params, fields) {
+        for (let page = 1; ; page++) {
+            const query = new URLSearchParams({ ...params, per_page: pageSize, page });
+            const items = request('GET', `${endpoint}/${path}?${query}`, null, `map(${fields})`);
+            if (!Array.isArray(items)) throw new Error('Expected a GitHub results page');
+            yield* items;
+            if (items.length < pageSize) return;
+        }
+    }
+    function pullPages(state, ref) {
+        if (state !== 'open' && !ref) throw new Error('Recovery requires an exact branch');
+        return pages('pulls', ref ? { state, head: `${owner}:${ref}` } : { state }, pullFields);
+    }
     return {
-        listPulls: async state => request('GET', `${endpoint}/pulls?state=${state}&per_page=100`, null, true).flat(),
-        getPull: async number => request('GET', `${endpoint}/pulls/${number}`),
-        listEvents: async number => request('GET', `${endpoint}/issues/${number}/timeline?per_page=100`, null, true).flat(),
-        listComments: async number => request('GET', `${endpoint}/issues/${number}/comments?per_page=100`, null, true).flat(),
-        comment: async (number, body) => request('POST', `${endpoint}/issues/${number}/comments`, { body }),
-        close: async number => request('PATCH', `${endpoint}/pulls/${number}`, { state: 'closed' }),
+        listPulls: async (state, ref) => [...pullPages(state, ref)],
+        pullPages,
+        listBranchHeads: async prefixes => {
+            const unique = new Map();
+            for (const prefix of new Set(prefixes)) {
+                const path = prefix.split('/').map(encodeURIComponent).join('/');
+                const heads = request('GET', `${endpoint}/git/matching-refs/heads/${path}`, null,
+                    'map(select(.object.type == "commit") | {ref, sha: .object.sha})');
+                if (!Array.isArray(heads)) throw new Error('Expected matching GitHub branch refs');
+                for (const head of heads) {
+                    if (head.ref.startsWith(`refs/heads/${prefix}`) && shaPattern.test(head.sha)) {
+                        unique.set(head.ref.slice('refs/heads/'.length), head.sha);
+                    }
+                }
+            }
+            return Array.from(unique, ([ref, sha]) => ({ ref, sha }));
+        },
+        getPull: async number => request('GET', `${endpoint}/pulls/${number}`, null, pullFields),
+        listEvents: async number => [...pages(`issues/${number}/timeline`, {},
+            `{event, created_at, actor: (.actor | ${actorFields})}`)],
+        listComments: async number => [...pages(`issues/${number}/comments`, {},
+            `{body, created_at, user: (.user | ${actorFields})}`)],
+        comment: async (number, body) => request('POST', `${endpoint}/issues/${number}/comments`, { body }, '{id}'),
+        close: async number => request('PATCH', `${endpoint}/pulls/${number}`, { state: 'closed' }, '{number}'),
         deleteBranch: async (branch, sha) => {
             if (!process.env.GH_TOKEN) throw new Error('Missing branch cleanup credential');
             const auth = Buffer.from(`x-access-token:${process.env.GH_TOKEN}`).toString('base64');

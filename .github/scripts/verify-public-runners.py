@@ -113,7 +113,8 @@ class Context:
         if scope == "inputs":
             value = next((item for key, item in source.items() if key.lower() == name.lower()), "")
         else:
-            value = source.get(name)
+            key = matrix_key(name)
+            value = source.get(key, Unresolved(f"matrix.{name} is not defined in strategy.matrix"))
             return matrix_labels(value)
         if isinstance(value, Unresolved):
             raise value
@@ -164,6 +165,22 @@ class UnknownMatrix(dict):
         return Unresolved(f"matrix.{key} is unknown: {self.reason}")
 
 
+def matrix_key(key):
+    if not isinstance(key, str):
+        raise Unresolved("matrix has a non-string key")
+    return key.lower()
+
+
+def matrix_fields(mapping):
+    fields = {}
+    for key, value in mapping.items():
+        normalized = matrix_key(key)
+        if normalized in fields:
+            raise Unresolved(f"matrix has ambiguous key '{normalized}'")
+        fields[normalized] = value
+    return fields
+
+
 def matrix_labels(value):
     if isinstance(value, Unresolved):
         raise value
@@ -210,6 +227,7 @@ def matrix_rows(job, context):
     if not isinstance(matrix, dict):
         return [UnknownMatrix("strategy.matrix is not static")]
     try:
+        matrix = matrix_fields(matrix)
         include = matrix.get("include", [])
         exclude = matrix.get("exclude", [])
         if any(not isinstance(entries, list) or not all(isinstance(entry, dict) for entry in entries)
@@ -221,13 +239,13 @@ def matrix_rows(job, context):
         if prod(map(len, axes.values())) > MAX_MATRIX_ROWS or len(include) > MAX_MATRIX_ROWS:
             raise Unresolved("matrix exceeds the row limit")
         axes = {key: resolve_cell(values, context) for key, values in axes.items()}
-        exclusions = resolve_cell(exclude, context)
+        exclusions = [resolve_cell(matrix_fields(entry), context) for entry in exclude]
         originals = [dict(zip(axes, cells)) for cells in product(*axes.values())] if axes else []
         originals = [row for row in originals if not any(
             entry.keys() <= row.keys() and all(cell_matches(row[key], value) for key, value in entry.items())
             for entry in exclusions)]
         rows = [row.copy() for row in originals]
-        for entry in resolve_cell(include, context):
+        for entry in (resolve_cell(matrix_fields(item), context) for item in include):
             matches = [row for original, row in zip(originals, rows)
                        if all(cell_matches(original[key], entry[key]) for key in original.keys() & entry.keys())]
             if matches:
@@ -237,7 +255,11 @@ def matrix_rows(job, context):
                 rows.append(entry)
                 if len(rows) > MAX_MATRIX_ROWS:
                     raise Unresolved("matrix exceeds the row limit")
-        return rows
+        if not rows:
+            raise Unresolved("matrix expands to no rows")
+        # Only an omitted property in an otherwise known matrix can use a fallback.
+        keys = set().union(*rows)
+        return [dict.fromkeys(keys) | row for row in rows]
     except Unresolved as error:
         return [UnknownMatrix(str(error))]
 

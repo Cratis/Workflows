@@ -34,7 +34,20 @@ function fakeApi(pulls, failure) {
     const refs = new Map(pulls.map(item => [item.head.ref, item.head.sha]));
     const check = method => { if (method === failure) throw new Error(`API failure: ${method}`); };
     return { writes, comments, refs, events,
-        async listPulls(state) { check('listPulls'); return structuredClone(pulls.filter(item => item.state === state)); },
+        async listPulls(state, ref) {
+            check('listPulls');
+            assert.equal(state, 'open');
+            return structuredClone(pulls.filter(item => item.state === state && (!ref || item.head.ref === ref)));
+        },
+        *pullPages(state, ref) {
+            assert.equal(state, 'closed');
+            assert.ok(ref);
+            yield* structuredClone(pulls.filter(item => item.state === state && item.head.ref === ref));
+        },
+        async listBranchHeads(prefixes) {
+            return [...refs].filter(([ref]) => prefixes.some(prefix => ref.startsWith(prefix)))
+                .map(([ref, sha]) => ({ ref, sha }));
+        },
         async getPull(number) { check('getPull'); return structuredClone(pulls.find(item => item.number === number)); },
         async listComments(number) { check('listComments'); return comments.get(number) ?? []; },
         async listEvents(number) { check('listEvents'); return events.get(number) ?? []; },
@@ -226,8 +239,22 @@ test('changed eligibility after the receipt prevents closing or deleting', async
     }
 });
 
+test('retries a transient close failure without writing a second receipt', async () => {
+    const older = oldPull();
+    const api = fakeApi([older, newPull()]);
+    const close = api.close;
+    api.close = async () => { throw new Error('Temporary close failure'); };
+    await assert.rejects(run({ api, ...options, log() {} }), /Temporary close failure/);
+    assert.deepEqual(api.writes, [['comment', 1, 'Superseded by #2']]);
+    assert.equal(older.state, 'open');
+    api.close = close;
+    await run({ api, ...options, log() {} });
+    assert.deepEqual(api.writes, [['comment', 1, 'Superseded by #2'], ['close', 1], ['deleteBranch', older.head.ref]]);
+    assert.equal(api.refs.has(older.head.ref), false);
+});
+
 test('recovers only the exact head and replacement after a close interrupted before deletion', async () => {
-    for (const condition of ['unchanged', 'forged', 'reopened', 'reclosed', 'reused', 'reused-same-head', 'replacement', 'closed-by-other', 'ambiguous', 'unmarked']) {
+    for (const condition of ['unchanged', 'replacement-merged', 'forged', 'reopened', 'reclosed', 'reused', 'reused-same-head', 'replacement', 'closed-by-other', 'ambiguous', 'unmarked']) {
         const older = oldPull();
         const newer = newPull();
         const api = fakeApi([older, newer], 'deleteBranch');
@@ -235,6 +262,7 @@ test('recovers only the exact head and replacement after a close interrupted bef
         assert.equal(older.state, 'closed');
         const [receipt] = api.comments.get(1);
         switch (condition) {
+            case 'replacement-merged': newer.state = 'closed'; newer.merged = true; newer.merged_at = older.closed_at; break;
             case 'forged': api.comments.set(1, [{ ...receipt, user: { ...bot, id: 42 } }]); break;
             case 'reopened': older.state = 'open'; break;
             case 'reclosed': api.events.get(1).push({ event: 'reopened', created_at: '2026-10-31T00:00:02Z' }); break;
@@ -255,10 +283,83 @@ test('recovers only the exact head and replacement after a close interrupted bef
             return 'deleted';
         };
         await run({ api, ...options, log() {} });
+        const listComments = api.listComments;
+        api.listComments = async number => {
+            if (!api.refs.has(older.head.ref)) assert.notEqual(number, 1, 'deleted branches must not be revisited');
+            return listComments(number);
+        };
         await run({ api, ...options, log() {} });
+        const recovered = ['unchanged', 'replacement-merged'].includes(condition);
         assert.deepEqual(api.writes, [['comment', 1, 'Superseded by #2'], ['close', 1],
-            ...(condition === 'unchanged' ? [['deleteBranch', older.head.ref]] : [])], condition);
-        assert.equal(api.refs.has(older.head.ref), condition !== 'unchanged', condition);
+            ...(recovered ? [['deleteBranch', older.head.ref]] : [])], condition);
+        assert.equal(api.refs.has(older.head.ref), !recovered, condition);
+    }
+});
+
+test('GitHub adapter reads large pages and scopes recovery to surviving prefixes and exact heads', () => {
+    const root = mkdtempSync(join(tmpdir(), 'bump-api-fixture-'));
+    try {
+        const older = { ...oldPull(), state: 'closed', merged_at: null };
+        older.head.sha = sha;
+        const closedPage = [older, ...Array.from({ length: 24 }, (_, index) => ({
+            ...older, number: index + 10, merged_at: older.created_at,
+        }))];
+        const moduleUrl = new URL('../close-superseded-bump-pulls.mjs', import.meta.url).href;
+        const commands = `
+            import assert from 'node:assert/strict';
+            import { existsSync, writeFileSync } from 'node:fs';
+            const processed = ${JSON.stringify(join(root, 'candidate-read'))};
+            const [command, methodOption, method, path, jqOption, jq] = process.argv.slice(2);
+            assert.equal(command, 'api');
+            assert.equal(methodOption, '--method');
+            assert.equal(method, 'GET');
+            assert.equal(jqOption, '--jq');
+            const { pathname, searchParams } = new URL(path, 'https://example.invalid');
+            const base = '/repos/${repository}/';
+            const branch = ${JSON.stringify(older.head.ref)};
+            let response;
+            if (pathname === base + 'pulls') {
+                const state = searchParams.get('state');
+                const page = searchParams.get('page');
+                assert.equal(searchParams.get('per_page'), '25');
+                assert.ok(jq.includes('.head.ref') && !jq.includes('body'));
+                if (state === 'open') {
+                    assert.ok(!searchParams.has('head'));
+                    assert.equal(page, '1');
+                    response = [];
+                } else {
+                    assert.equal(state, 'closed');
+                    assert.equal(searchParams.get('head'), 'Cratis:' + branch);
+                    if (page === '1') {
+                        // Even an unexpectedly large result must fit the explicit page buffer.
+                        response = ${JSON.stringify(closedPage)}.map(pull => ({ ...pull, body: 'x'.repeat(82 * 1024) }));
+                    } else {
+                        assert.equal(page, '2');
+                        assert.ok(existsSync(processed), 'recovery must process candidates before fetching the next page');
+                        response = [];
+                    }
+                }
+            } else if (pathname === base + 'git/matching-refs/heads/align-versions/') {
+                assert.ok(jq.includes('.object.sha'));
+                response = [{ ref: 'refs/heads/' + branch, sha: '${sha}' },
+                    { ref: 'refs/heads/unrelated/branch', sha: '${sha}' }];
+            } else if (pathname === base + 'issues/1/comments') {
+                writeFileSync(processed, '');
+                response = [];
+            } else {
+                throw new Error('Unexpected endpoint: ' + path);
+            }
+            console.log(JSON.stringify(response));
+        `;
+        writeFileSync(join(root, 'gh'), `#!${process.execPath}\n${commands}`, { mode: 0o755 });
+        const program = `import { githubApi, run } from ${JSON.stringify(moduleUrl)};
+            const repository = ${JSON.stringify(repository)};
+            await run({ api: githubApi(repository), repository, dryRun: true, log() {} });`;
+        execFileSync(process.execPath, ['--input-type=module', '-e', program], {
+            env: { PATH: `${root}:${process.env.PATH}` }, encoding: 'utf8',
+        });
+    } finally {
+        rmSync(root, { recursive: true, force: true });
     }
 });
 
