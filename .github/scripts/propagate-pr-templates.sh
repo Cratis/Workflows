@@ -23,66 +23,69 @@ extract_sha() {
   local val
   val=$(echo "$response" | jq -r "$jq_path // empty" 2>/dev/null || true)
   # Validate: must look like a git SHA (40 or 64 hex chars)
-  if [[ "$val" =~ ^[0-9a-f]{40,64}$ ]]; then
+  if [[ "$val" =~ ^([0-9a-f]{40}|[0-9a-f]{64})$ ]]; then
     echo "$val"
   fi
+}
+
+# Keep branch ref identity separate from the segment-encoded URL path.
+branch_path() {
+  git check-ref-format "refs/heads/$1" || return 1
+  jq -ner --arg branch "$1" '$branch | split("/") | map(@uri) | join("/")'
+}
+
+ref_commit() {
+  jq -esr --arg ref "refs/heads/$1" '
+    select(length == 1) | .[0]
+    | select(.ref == $ref and .object.type == "commit") | .object.sha
+    | select(type == "string" and (length == 40 or length == 64) and test("^[0-9a-f]+$"))' <<<"$2"
 }
 
 source_repo="Cratis/Workflows"
 repo="${TARGET_REPO:?TARGET_REPO must be set}"
 
-# ----------------------------------------------------------------
-# Fetch template files from the source repository
-# ----------------------------------------------------------------
-echo "Fetching PR and Issue template files from ${source_repo}..."
-source_tree_raw=$(gh api "repos/${source_repo}/git/trees/HEAD?recursive=1" 2>/dev/null || true)
+# Resolve the current trusted default branch after the matrix job gets its lock.
+# Neither the triggering event SHA nor the script checkout selects the templates.
+resolve_tip() {
+  local repository="$1" branch path response
+  branch=$(gh api "repos/$repository" --jq '.default_branch | select(type == "string" and length > 0)') || return 1
+  path=$(branch_path "$branch") || return 1
+  response=$(gh api "repos/$repository/git/ref/heads/$path") || return 1
+  tip_sha=$(ref_commit "$branch" "$response") || return 1
+  tip_branch="$branch"
+  tip_path="$path"
+}
 
-if [ -z "$source_tree_raw" ]; then
-  echo "::error::Could not fetch tree from ${source_repo}"
+if ! resolve_tip "$source_repo"; then
+  echo "::error::Could not confirm the source default branch ref."
   exit 1
 fi
-
-template_files=$(echo "$source_tree_raw" | jq -c \
-  '[.tree[] | select(.type == "blob") |
-   select(.path | test("^\\.github/(ISSUE_TEMPLATE/|pull_request_template\\.md$)")) |
-   {path: .path, sha: .sha}]' 2>/dev/null || true)
-
-if [ -z "$template_files" ] || [ "$template_files" = "[]" ]; then
+source_branch="$tip_branch"
+source_sha="$tip_sha"
+echo "Fetching PR and Issue template files from ${source_repo}..."
+if ! source_tree_raw=$(gh api "repos/${source_repo}/git/trees/${source_sha}?recursive=1") ||
+  ! template_files=$(jq -ce '
+    select(.truncated == false and (.tree | type) == "array") |
+    [.tree[] | select(.type == "blob") |
+    select(.path | test("^\\.github/(ISSUE_TEMPLATE/|pull_request_template\\.md$)")) |
+    {path: .path, sha: .sha}]' <<<"$source_tree_raw"); then
+  echo "::error::Could not fetch a complete template tree from ${source_repo}."
+  exit 1
+fi
+if [ "$template_files" = "[]" ]; then
   echo "No template files found in ${source_repo} — nothing to propagate."
   exit 0
 fi
 echo "✓ Found $(echo "$template_files" | jq 'length') template file(s) in ${source_repo}"
 
 echo "Processing Cratis/${repo}..."
-
-# ----------------------------------------------------------------
-# 1. Get default branch and HEAD SHA
-# ----------------------------------------------------------------
-repo_info_error=$(mktemp)
-default_branch=$(gh api "repos/Cratis/${repo}" \
-  --jq '.default_branch' \
-  2>"$repo_info_error" || true)
-if [ -z "$default_branch" ]; then
-  repo_info_api_error=$(cat "$repo_info_error" 2>/dev/null || true)
-  echo "::error::Could not get default branch for ${repo}"
-  [ -n "$repo_info_api_error" ] && echo "  API error: $repo_info_api_error"
-  rm -f "$repo_info_error"
+if ! resolve_tip "Cratis/$repo"; then
+  echo "::error::Could not confirm the target default branch ref for ${repo}."
   exit 1
 fi
-rm -f "$repo_info_error"
-
-head_sha_error=$(mktemp)
-_head_sha_resp=$(gh api "repos/Cratis/${repo}/git/ref/heads/${default_branch}" \
-  2>"$head_sha_error" || true)
-head_sha=$(extract_sha "$_head_sha_resp" '.object.sha')
-if [ -z "$head_sha" ]; then
-  head_sha_api_error=$(cat "$head_sha_error" 2>/dev/null || true)
-  echo "::error::Could not get HEAD SHA for ${repo} (${default_branch} branch not found)"
-  [ -n "$head_sha_api_error" ] && echo "  API error: $head_sha_api_error"
-  rm -f "$head_sha_error"
-  exit 1
-fi
-rm -f "$head_sha_error"
+default_branch="$tip_branch"
+default_branch_path="$tip_path"
+head_sha="$tip_sha"
 
 # ----------------------------------------------------------------
 # 2. Get the commit's tree SHA and current full tree
@@ -234,22 +237,22 @@ echo "✓ Created commit ${new_commit_sha} in ${repo}"
 # The PAT owner must be configured as a bypass actor on the target
 # repository's branch protection ruleset for this push to succeed.
 # ----------------------------------------------------------------
-push_error=$(mktemp)
-push_result=$(gh api -X PATCH "repos/Cratis/${repo}/git/refs/heads/${default_branch}" \
-  -f sha="$new_commit_sha" \
-  -F force=false \
-  2>"$push_error" || true)
-updated_sha=$(extract_sha "$push_result" '.object.sha')
-
-if [ -z "$updated_sha" ]; then
-  push_api_error=$(cat "$push_error" 2>/dev/null || true)
-  push_msg=$(echo "$push_result" | jq -r '.message // empty' 2>/dev/null || true)
-  echo "::error::Could not push commit to ${default_branch} in ${repo}"
-  [ -n "$push_api_error" ] && echo "  API error: $push_api_error"
-  [ -n "$push_msg" ]       && echo "  GitHub message: $push_msg"
-  rm -f "$push_error"
+if ! resolve_tip "Cratis/$repo" || [ "$tip_branch" != "$default_branch" ] || [ "$tip_sha" != "$head_sha" ]; then
+  echo "::error::The target branch could not be confirmed at its inspected tip. Start a fresh template propagation run."
   exit 1
 fi
-rm -f "$push_error"
+if ! resolve_tip "$source_repo" || [ "$tip_branch" != "$source_branch" ] || [ "$tip_sha" != "$source_sha" ]; then
+  echo "::error::The template source could not be confirmed at its inspected tip. Start a fresh template propagation run."
+  exit 1
+fi
+if ! push_result=$(gh api -X PATCH "repos/Cratis/${repo}/git/refs/heads/${default_branch_path}" \
+  -f sha="$new_commit_sha" -F force=false); then
+  echo "::error::The target ref was not updated. Start a fresh template propagation run."
+  exit 1
+fi
+if [ "$(ref_commit "$default_branch" "$push_result")" != "$new_commit_sha" ]; then
+  echo "::error::The updated ref did not match the template commit. Inspect the target before rerunning."
+  exit 1
+fi
 
 echo "✓ Pushed PR and Issue templates directly to ${default_branch} in ${repo}"

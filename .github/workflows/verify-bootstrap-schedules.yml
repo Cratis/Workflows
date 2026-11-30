@@ -8,6 +8,9 @@ on:
       - .github/scripts/tests/bootstrap-schedules.test.py
       - .github/scripts/tests/bootstrap-rollout.test.py
       - .github/scripts/bootstrap-common-workflows.sh
+      - .github/scripts/propagate-pr-templates.sh
+      - .github/scripts/tests/propagate-pr-templates.test.py
+      - .github/workflows/propagate-pr-templates.yml
       - .github/workflows/verify-bootstrap-schedules.yml
   push:
     branches: [main]
@@ -15,6 +18,9 @@ on:
       - .github/scripts/tests/bootstrap-schedules.test.py
       - .github/scripts/tests/bootstrap-rollout.test.py
       - .github/scripts/bootstrap-common-workflows.sh
+      - .github/scripts/propagate-pr-templates.sh
+      - .github/scripts/tests/propagate-pr-templates.test.py
+      - .github/workflows/propagate-pr-templates.yml
       - .github/workflows/verify-bootstrap-schedules.yml
 
 permissions:
@@ -37,3 +43,5 @@ jobs:
       - name: Verify the canary-first, staggered rollout without CI skip tokens
         # bash, jq, a stub gh and a recording SLEEP_CMD; no token and no GitHub API calls.
         run: python3 .github/scripts/tests/bootstrap-rollout.test.py
+      - name: Verify template propagation snapshots and ref updates
+        run: python3 .github/scripts/tests/propagate-pr-templates.test.py

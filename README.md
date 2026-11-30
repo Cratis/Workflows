@@ -1535,9 +1535,11 @@ branch-rule bypass described in the workflow. Exact deployment effects need
 separate approval before merging a watched file.
 
 When branch protection or rulesets reject a direct push with HTTP 422, the bootstrap
-creates or updates `bootstrap/common-workflows` and an open pull request into the
-default branch, labeled `no-release`; this is not counted as a push or canary and
-triggers no stagger. This fallback requires **Pull requests: write** on the token
+proposes its change in an open pull request into the default branch, labeled
+`no-release`. It first tries to create `bootstrap/common-workflows`. If that ref
+already exists, it reuses only a matching open proposal or creates a separate
+branch for the inspected base and proposed tree; it never overwrites an existing
+proposal branch. This is not counted as a push or canary and triggers no stagger. This fallback requires **Pull requests: write** on the token
 (in addition to repository/workflow write permissions; a classic PAT uses `repo`).
 
 A run does not start every push-triggered workflow in every repository at once
