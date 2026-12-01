@@ -18,6 +18,7 @@ POLL, STAGGER, SETTLE, TIMEOUT = 3, 7, 9, 30
 FAKE = r'''#!/usr/bin/env python3
 import base64, hashlib, json, os, sys
 from pathlib import Path
+from urllib.parse import unquote
 p = Path(os.environ['STUB_STATE'])
 s = json.loads(p.read_text())
 a = sys.argv[1:]
@@ -30,9 +31,19 @@ fields = dict(a[i+1].split('=',1) for i,x in enumerate(a) if x in ['-f','-F'])
 body = json.load(sys.stdin) if '--input' in a else {}
 error = None
 result = None
+def ref(branch, sha, **overrides):
+    return dict({'ref': 'refs/heads/' + branch, 'object': {'type': 'commit', 'sha': sha}}, **overrides)
+
+def pull(number, branch, base, sha):
+    repo = {'full_name': 'Cratis/' + name}
+    return {'number': number, 'state': 'open', 'html_url': f'https://github.com/Cratis/{name}/pull/{number}',
+            'head': {'ref': branch, 'sha': sha, 'repo': repo}, 'base': {'ref': base, 'repo': repo}}
+
 def oid(x):
     return hashlib.sha1(json.dumps([name, x],sort_keys=True).encode()).hexdigest()
-if method == 'GET' and '/actions/runs?' in endpoint and 'head_sha=' not in endpoint:
+if f'{method} {endpoint}' in s.get('api_errors', {}):
+    error = s['api_errors'][f'{method} {endpoint}']
+elif method == 'GET' and '/actions/runs?' in endpoint and 'head_sha=' not in endpoint:
     # The pre-flight read of a canary's Actions runs.
     if name in s.get('actions_unreadable', []): error = 'HTTP 403 Resource not accessible by personal access token'
     else: result = {'total_count':0,'workflow_runs':[]}
@@ -45,11 +56,18 @@ elif method == 'GET' and '/actions/runs?' in endpoint:
     if step == 'error': error = 'HTTP 503 runs unavailable'
     else: result = {'total_count':len(step),'workflow_runs':[dict(run, head_sha=sha) for run in step]}
 elif method == 'GET' and endpoint.count('/') == 2:
-    result = {'default_branch':'main','permissions':{'push':True},'private':False}
+    result = {'default_branch':r.get('branch', 'main'),'permissions':{'push':True},'private':False}
 elif '/git/ref/heads/' in endpoint:
-    result = {'object':{'sha':r['head']}}
+    branch = unquote(endpoint.split('/git/ref/heads/')[1])
+    if branch == r.get('branch', 'main'):
+        result = ref(branch, r['head'], **r.get('read_ref_overrides', {}))
+        error = r.get('read_ref_error')
+    else:
+        result = ref(branch, r['proposal_heads'][branch])
 elif method == 'GET' and '/git/commits/' in endpoint:
-    result = r['commits'][endpoint.split('/')[-1]]
+    sha = endpoint.split('/')[-1]
+    commit = r['commits'][sha]
+    result = dict(commit, sha=sha, parents=[{'sha': parent} for parent in commit.get('parents', [])])
 elif method == 'GET' and '/git/trees/' in endpoint:
     result = {'tree':r['trees'][endpoint.split('/')[-1].split('?')[0]], 'truncated':False}
 elif method == 'GET' and '/git/blobs/' in endpoint:
@@ -68,26 +86,20 @@ elif method == 'POST' and endpoint.endswith('/git/trees'):
     r['trees'][sha] = list(entries.values())
     result = {'sha':sha}
 elif method == 'POST' and endpoint.endswith('/git/commits'):
-    sha = oid(body)
+    sha = oid([body, len(r['commits'])])
     r['commits'][sha] = {'tree':{'sha':body['tree']},'parents':body['parents'],'message':body['message']}
     result = {'sha':sha}
-elif endpoint in s.get('api_errors', {}):
-    error = s['api_errors'][endpoint]
 elif method == 'POST' and endpoint.endswith('/git/refs'):
-    if r.get('bootstrap_head'): error = 'Reference already exists (HTTP 422)'
+    branch = fields['ref'].removeprefix('refs/heads/')
+    proposals = r.setdefault('proposal_heads', {})
+    if branch in proposals:
+        error = 'Reference already exists (HTTP 422)'
     else:
-        r['bootstrap_head'] = fields['sha']
-        result = {'object':{'sha':fields['sha']}}
-elif method == 'PATCH' and endpoint.endswith('/git/refs/heads/bootstrap/common-workflows'):
-    assert fields['force'] == 'true'
-    r['bootstrap_head'] = fields['sha']
-    result = {'object':{'sha':fields['sha']}}
-elif method == 'GET' and '/pulls?' in endpoint:
-    assert endpoint.endswith('?head=Cratis:bootstrap/common-workflows&state=open')
-    result = r.get('pulls', [])
+        proposals[branch] = fields['sha']
+        result = ref(branch, fields['sha'])
 elif method == 'POST' and endpoint.endswith('/pulls'):
-    result = dict(fields, number=42, html_url='https://github.com/Cratis/'+name+'/pull/42')
-    result['base'] = {'ref':fields['base']}
+    branch = fields['head']
+    result = dict(pull(42, branch, fields['base'], r['proposal_heads'][branch]), title=fields['title'], body=fields['body'])
     r.setdefault('pulls', []).append(result)
 elif method == 'POST' and endpoint.endswith('/labels'):
     if '/issues/' in endpoint:
@@ -97,17 +109,24 @@ elif method == 'POST' and endpoint.endswith('/labels'):
         assert fields['name'] == 'no-release'
     result = []
 elif method == 'PATCH' and '/git/refs/heads/' in endpoint:
+    branch = unquote(endpoint.split('/git/refs/heads/')[1])
+    assert branch == r.get('branch', 'main') and fields['force'] == 'false'
     errors = r.get('push_errors', [])
     if errors:
         rejection = errors.pop(0)
         error = rejection['error']
-        result = {'message':rejection.get('message', '')}
+        if rejection.get('applied'):
+            assert r['commits'][fields['sha']]['parents'] == [r['head']]
+            r['head'] = fields['sha']
+            s['events'].append('push ' + name)
+        if rejection['message']:
+            result = {'message':rejection['message']}
     elif r['commits'][fields['sha']]['parents'] != [r['head']]:
         error = 'Update is not a fast forward (HTTP 422)'
     else:
         r['head'] = fields['sha']
         s['events'].append('push ' + name)
-        result = {'object':{'sha':r['head']}}
+        result = ref(branch, r['head'], **r.get('write_ref_overrides', {}))
 else:
     error = 'UNEXPECTED API CALL '+repr(a)
 p.write_text(json.dumps(s))
@@ -118,7 +137,7 @@ if error:
 if '--jq' in a:
     q = a[a.index('--jq')+1]
     if q == '.permissions.push // false': print('true')
-    elif q == '.default_branch': print(result['default_branch'])
+    elif q == '.default_branch | select(type == "string" and length > 0)': print(result['default_branch'])
     elif q == '.private': print('true' if result['private'] else 'false')
     elif q == '.content': print(result['content'])
     else: raise Exception(q)
@@ -183,9 +202,9 @@ class BootstrapRolloutTests(unittest.TestCase):
         self.state = json.loads(self.state_file.read_text())
         return output
 
-    def reject_push(self, error, message='', **repo_state):
+    def reject_push(self, error, message='', *, applied=False, **repo_state):
         state = json.loads(self.state_file.read_text())
-        state['repos']['Alpha'].update(repo_state, push_errors=[{'error': error, 'message': message}])
+        state['repos']['Alpha'].update(repo_state, push_errors=[{'error': error, 'message': message, 'applied': applied}])
         self.state_file.write_text(json.dumps(state))
 
     def message(self, name):
@@ -319,17 +338,17 @@ class BootstrapRolloutTests(unittest.TestCase):
         out = self.run_bootstrap(['Alpha', 'Beta'])
         repo = self.state['repos']['Alpha']
         pr = repo['pulls'][0]
-        commit = repo['commits'][repo['bootstrap_head']]
+        commit = repo['commits'][repo['proposal_heads']['bootstrap/common-workflows']]
         self.assertEqual(repo['head'], 'a'*40)
         self.assertEqual(commit['parents'], [repo['head']])
         self.assertEqual(pr['title'], commit['message'])
-        self.assertEqual(pr['head'], 'bootstrap/common-workflows')
-        self.assertEqual(pr['base'], {'ref': 'main'})
+        self.assertEqual(pr['head']['ref'], 'bootstrap/common-workflows')
+        self.assertEqual(pr['base']['ref'], 'main')
         self.assertIn("default branch's rules require checks", pr['body'])
         for token in SKIP_TOKENS:
             self.assertNotIn(token, (pr['title'] + pr['body']).lower())
         self.assertEqual(repo['pr_labels'], ['no-release'])
-        self.assertIn('Opened/updated pull request https://github.com/Cratis/Alpha/pull/42 in Alpha:', out)
+        self.assertIn('Prepared pull request https://github.com/Cratis/Alpha/pull/42 in Alpha:', out)
         self.assertIn('pull requests opened/updated: 1', out)
         self.assertRegex(out, r'Summary:\s+0 failure\(s\)')
         self.assertEqual(self.state['events'], ['push Beta'] + [f'sleep {POLL}'] * (SETTLE // POLL))
@@ -343,26 +362,93 @@ class BootstrapRolloutTests(unittest.TestCase):
         self.assertIn('pull requests opened/updated: 1', out)
         self.assertRegex(out, r'Summary:\s+0 failure\(s\)')
 
-    def test_existing_branch_is_force_updated_and_matching_open_pull_request_reused(self):
-        self.initialize(['Alpha'])
-        existing = [{'number': 12, 'html_url': 'https://github.com/Cratis/Alpha/pull/12',
-                     'base': {'ref': 'other'}},
-                    {'number': 13, 'html_url': 'https://github.com/Cratis/Alpha/pull/13',
-                     'base': {'ref': 'main'}}]
-        self.reject_push('gh: Repository rule violations (HTTP 422)', bootstrap_head='c'*40, pulls=existing)
-        out = self.run_bootstrap(['Alpha'])
-        repo = self.state['repos']['Alpha']
-        self.assertNotEqual(repo['bootstrap_head'], 'c'*40)
-        self.assertEqual(repo['commits'][repo['bootstrap_head']]['parents'], [repo['head']])
-        self.assertEqual(repo['pulls'], existing)
-        self.assertEqual(repo['pr_labels'], ['no-release'])
-        self.assertFalse([call for call in self.state['calls'] if '-X' in call
-                          and call[call.index('-X') + 1] == 'POST' and call[call.index('-X') + 2].endswith('/pulls')])
-        self.assertIn('Opened/updated pull request https://github.com/Cratis/Alpha/pull/13', out)
-        self.assertIn('Processed 1 repo(s), pushed 0 commit(s)', out)
-        self.assertIn('pull requests opened/updated: 1', out)
-        self.assertEqual(self.state['events'], [])
-        self.assertEqual(self.state['run_reads'], {})
+    def test_existing_proposal_is_untouched_and_rollout_continues(self):
+        self.initialize(['Alpha', 'Beta'])
+        fixed = 'bootstrap/common-workflows'
+        target = {'full_name': 'Cratis/Alpha'}
+        independent = 'c' * 40
+        existing = {'number': 13, 'html_url': 'https://github.com/Cratis/Alpha/pull/13', 'state': 'open',
+                    'base': {'ref': 'main', 'repo': target}, 'head': {'ref': fixed, 'sha': independent, 'repo': target}}
+        self.reject_push('gh: Repository rule violations (HTTP 422)', proposal_heads={fixed: independent}, pulls=[existing])
+        state = json.loads(self.state_file.read_text())
+        independent_commit = {'tree': {'sha': 'b' * 40}, 'parents': ['a' * 40]}
+        state['repos']['Alpha']['commits'][independent] = independent_commit
+        self.state_file.write_text(json.dumps(state))
+
+        out = self.run_bootstrap(['Alpha', 'Beta'], expected=1)
+        alpha = self.state['repos']['Alpha']
+        self.assertEqual(alpha['head'], 'a' * 40)
+        self.assertEqual(alpha['proposal_heads'], {fixed: independent})
+        self.assertEqual(alpha['commits'][independent], independent_commit)
+        self.assertEqual(alpha['pulls'], [existing])
+        calls = self.touched('Alpha')
+        proposal_calls = [call for call in calls if any(
+            path.endswith(('/git/refs', '/pulls', f'/git/ref/heads/{fixed}', f'/git/commits/{independent}'))
+            for path in call)]
+        self.assertEqual(proposal_calls, [calls[-1]])
+        self.assertIn('POST', calls[-1])
+        self.assertIn('repos/Cratis/Alpha/git/refs', calls[-1])
+        self.assertIn(f'ref=refs/heads/{fixed}', calls[-1])
+        patches = [call for call in calls if 'PATCH' in call]
+        self.assertEqual(len(patches), 1)
+        self.assertIn('force=false', patches[0])
+        self.assertEqual(self.state['events'], ['push Beta'] + [f'sleep {POLL}'] * (SETTLE // POLL))
+        self.assertEqual(list(self.state['run_reads']), ['Beta'])
+        self.assertRegex(out, r'Summary:\s+1 failure\(s\)')
+
+    def test_default_branch_endpoint_uses_encoded_segments_and_binds_readback(self):
+        branch = 'release/part#1%next'
+        encoded = 'release/part%231%25next'
+        for condition in ('valid', 'read-ref', 'read-type', 'read-sha', 'read-error', 'patch-ref', 'patch-sha'):
+            with self.subTest(condition=condition):
+                names = ['Alpha', 'Beta'] if condition.startswith('patch-') else ['Alpha']
+                self.initialize(names)
+                state = json.loads(self.state_file.read_text())
+                state['repos']['Alpha']['branch'] = branch
+                repo = state['repos']['Alpha']
+                if condition == 'read-error':
+                    repo['read_ref_error'] = 'HTTP 503'
+                elif condition == 'read-type':
+                    repo['read_ref_overrides'] = {'object': {'type': 'tag', 'sha': 'a' * 40}}
+                elif condition == 'read-sha':
+                    repo['read_ref_overrides'] = {'object': {'type': 'commit', 'sha': 'invalid'}}
+                elif condition == 'read-ref':
+                    repo['read_ref_overrides'] = {'ref': 'refs/heads/other'}
+                elif condition == 'patch-ref':
+                    repo['write_ref_overrides'] = {'ref': 'refs/heads/other'}
+                elif condition == 'patch-sha':
+                    repo['write_ref_overrides'] = {'object': {'type': 'commit', 'sha': 'd' * 40}}
+                self.state_file.write_text(json.dumps(state))
+                self.run_bootstrap(names, expected=0 if condition == 'valid' else 1)
+                self.assertTrue(any(f'repos/Cratis/Alpha/git/ref/heads/{encoded}' in call for call in self.state['calls']))
+                patches = [call for call in self.state['calls'] if 'PATCH' in call]
+                if condition.startswith('read-'):
+                    self.assertEqual(patches, [])
+                else:
+                    self.assertEqual(len(patches), 1)
+                    self.assertIn(f'repos/Cratis/Alpha/git/refs/heads/{encoded}', patches[0])
+                    self.assertIn('force=false', patches[0])
+                if condition.startswith('patch-'):
+                    self.assertNotEqual(self.state['repos']['Alpha']['head'], 'a' * 40)
+                    self.assertEqual(self.state['repos']['Beta']['head'], 'a' * 40)
+                    self.assertEqual(self.touched('Beta'), [])
+                    self.assertEqual(self.state['events'], ['push Alpha'])
+                    self.assertEqual(self.state['run_reads'], {})
+
+    def test_ambiguous_patch_error_after_push_stops_before_the_next_repository(self):
+        for error, message in [('EOF', ''), ('gh: Service unavailable (HTTP 503)', 'Not a fast forward (HTTP 422)')]:
+            with self.subTest(error=error):
+                self.initialize(['Alpha', 'Beta'])
+                self.reject_push(error, message, applied=True)
+                self.run_bootstrap(['Alpha', 'Beta'], expected=1)
+                patches = [call for call in self.touched('Alpha') if 'PATCH' in call]
+                self.assertEqual(len(patches), 1)
+                self.assertIn(f"sha={self.state['repos']['Alpha']['head']}", patches[0])
+                self.assertNotEqual(self.state['repos']['Alpha']['head'], 'a' * 40)
+                self.assertEqual(self.state['repos']['Beta']['head'], 'a' * 40)
+                self.assertEqual(self.touched('Beta'), [])
+                self.assertEqual(self.state['events'], ['push Alpha'])
+                self.assertEqual(self.state['run_reads'], {})
 
     def test_unrelated_rejection_and_non_422_rule_errors_still_fail(self):
         for error in ['gh: Validation failed (HTTP 422)', 'gh: protected branch (HTTP 403)']:
@@ -373,7 +459,25 @@ class BootstrapRolloutTests(unittest.TestCase):
                 self.assertIn(error, out)
                 self.assertRegex(out, r'Summary:\s+1 failure\(s\)')
                 self.assertIn('pull requests opened/updated: 0', out)
-                self.assertNotIn('bootstrap_head', self.state['repos']['Alpha'])
+                self.assertNotIn('proposal_heads', self.state['repos']['Alpha'])
+
+    def test_timeout_statuses_stop_the_whole_rollout(self):
+        for error in ['gh: Request Timeout (HTTP 408)', 'gh: Client Closed Request (HTTP 499)']:
+            with self.subTest(error=error):
+                self.initialize(['Alpha', 'Beta'])
+                self.reject_push(error)
+                self.run_bootstrap(['Alpha', 'Beta'], expected=1)
+                self.assertEqual(self.touched('Beta'), [])
+                self.assertEqual(self.state['repos']['Beta']['head'], 'a' * 40)
+
+    def test_a_definite_4xx_fails_only_that_repository(self):
+        # The last reported status decides, even when gh printed an earlier one.
+        self.initialize(['Alpha', 'Beta'])
+        self.reject_push('gh: Service unavailable (HTTP 503)\ngh: Forbidden (HTTP 403)')
+        out = self.run_bootstrap(['Alpha', 'Beta'], expected=1)
+        self.assertRegex(out, r'Summary:\s+1 failure\(s\)')
+        self.assertEqual(self.state['repos']['Alpha']['head'], 'a' * 40)
+        self.assertNotEqual(self.state['repos']['Beta']['head'], 'a' * 40)
 
     def test_non_fast_forward_is_retried_before_considering_the_rule_fallback(self):
         self.initialize(['Alpha'])
@@ -381,28 +485,39 @@ class BootstrapRolloutTests(unittest.TestCase):
         out = self.run_bootstrap(['Alpha'])
         self.assertIn('Branch moved; retrying once from fresh HEAD', out)
         self.assertEqual(self.state['events'][0], 'push Alpha')
-        self.assertNotIn('bootstrap_head', self.state['repos']['Alpha'])
+        self.assertNotIn('proposal_heads', self.state['repos']['Alpha'])
         self.assertIn('pull requests opened/updated: 0', out)
         pushes = [call for call in self.state['calls'] if 'repos/Cratis/Alpha/git/refs/heads/main' in call]
         self.assertEqual(len(pushes), 2)
 
     def test_fallback_api_failures_fail_the_repository_except_label_creation(self):
-        endpoints = ['git/refs', 'git/refs/heads/bootstrap/common-workflows',
-                     'pulls?head=Cratis:bootstrap/common-workflows&state=open', 'pulls',
-                     'labels', 'issues/42/labels']
-        for endpoint in endpoints:
-            with self.subTest(endpoint=endpoint):
+        for endpoint, method in [('git/refs', 'POST'), ('git/ref/heads/bootstrap/common-workflows', 'GET'),
+                                 ('pulls', 'POST'), ('labels', 'POST'), ('issues/42/labels', 'POST')]:
+            with self.subTest(endpoint=endpoint, method=method):
                 self.initialize(['Alpha'])
-                branch = {'bootstrap_head': 'c'*40} if endpoint.startswith('git/refs/heads/') else {}
-                self.reject_push('gh: protected branch (HTTP 422)', **branch)
+                self.reject_push('gh: protected branch (HTTP 422)')
                 state = json.loads(self.state_file.read_text())
-                state['api_errors'] = {'repos/Cratis/Alpha/' + endpoint: 'gh: API unavailable (HTTP 503)'}
+                state['api_errors'] = {f'{method} repos/Cratis/Alpha/{endpoint}': 'gh: API unavailable (HTTP 503)'}
                 self.state_file.write_text(json.dumps(state))
-                out = self.run_bootstrap(['Alpha'], expected=0 if endpoint == 'labels' else 1)
-                self.assertIn('API unavailable (HTTP 503)', out)
-                self.assertIn('pull requests opened/updated: ' + ('1' if endpoint == 'labels' else '0'), out)
+                self.run_bootstrap(['Alpha'], expected=0 if endpoint == 'labels' else 1)
                 if endpoint == 'labels':
                     self.assertEqual(self.state['repos']['Alpha']['pr_labels'], ['no-release'])
+                if method == 'GET':
+                    repo = self.state['repos']['Alpha']
+                    self.assertIn('bootstrap/common-workflows', repo['proposal_heads'])
+                    self.assertFalse(repo.get('pulls'))
+                    self.assertFalse(any('repos/Cratis/Alpha/pulls' in call for call in self.touched('Alpha')))
+
+    def test_unrelated_create_validation_error_is_not_a_collision(self):
+        self.initialize(['Alpha'])
+        self.reject_push('gh: protected branch (HTTP 422)')
+        state = json.loads(self.state_file.read_text())
+        state['api_errors'] = {'POST repos/Cratis/Alpha/git/refs': 'gh: Validation failed (HTTP 422)'}
+        self.state_file.write_text(json.dumps(state))
+        self.run_bootstrap(['Alpha'], expected=1)
+        creates = [call for call in self.state['calls'] if 'repos/Cratis/Alpha/git/refs' in call]
+        self.assertEqual(len(creates), 1)
+        self.assertFalse(self.state['repos']['Alpha'].get('pulls'))
 
     def test_a_fallback_after_a_push_does_not_reuse_the_pushed_sha_or_trigger_another_stagger(self):
         self.initialize(['Fundamentals', 'Alpha', 'Beta'])

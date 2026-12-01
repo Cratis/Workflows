@@ -74,7 +74,7 @@ elif method == 'POST' and endpoint.endswith('/labels'):
         s.setdefault('labels', []).append(fields)
         result = fields
 elif '/git/ref/heads/' in endpoint:
-    result = {'object':{'sha':s['head']}}
+    result = {'ref':'refs/heads/main', 'object':{'type':'commit', 'sha':s['head']}}
 elif method == 'GET' and '/git/commits/' in endpoint:
     result = s['commits'][endpoint.split('/')[-1]]
 elif method == 'GET' and '/git/trees/' in endpoint:
@@ -124,7 +124,7 @@ elif method == 'PATCH' and '/git/refs/heads/' in endpoint:
         error = 'Update is not a fast forward (HTTP 422)'
     else:
         s['head'] = fields['sha']
-        result = {'object':{'sha':s['head']}}
+        result = {'ref':'refs/heads/main', 'object':{'type':'commit', 'sha':s['head']}}
 else:
     error = 'UNEXPECTED API CALL '+repr(a)
 p.write_text(json.dumps(s))
@@ -135,7 +135,7 @@ if error:
 if '--jq' in a:
     q = a[a.index('--jq')+1]
     if q == '.permissions.push // false': print('true')
-    elif q == '.default_branch': print(result['default_branch'])
+    elif q == '.default_branch | select(type == "string" and length > 0)': print(result['default_branch'])
     elif q == '.private': print('true' if result['private'] else 'false')
     elif q == '.content': print(result['content'])
     elif q == '.[].name | ascii_downcase':

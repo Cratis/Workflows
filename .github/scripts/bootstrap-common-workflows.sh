@@ -63,9 +63,22 @@ extract_sha() {
   local val
   val=$(echo "$response" | jq -r "$jq_path // empty" 2>/dev/null || true)
   # Validate: must look like a git SHA (40 or 64 hex chars)
-  if [[ "$val" =~ ^[0-9a-f]{40,64}$ ]]; then
+  if [[ "$val" =~ ^([0-9a-f]{40}|[0-9a-f]{64})$ ]]; then
     echo "$val"
   fi
+}
+
+# Keep branch ref identity separate from the segment-encoded URL path.
+branch_path() {
+  git check-ref-format "refs/heads/$1" || return 1
+  jq -ner --arg branch "$1" '$branch | split("/") | map(@uri) | join("/")'
+}
+
+ref_commit() {
+  jq -esr --arg ref "refs/heads/$1" '
+    select(length == 1) | .[0]
+    | select(.ref == $ref and .object.type == "commit") | .object.sha
+    | select(type == "string" and (length == 40 or length == 64) and test("^[0-9a-f]+$"))' <<<"$2"
 }
 
 repos_file="${REPOS_FILE:-$GITHUB_WORKSPACE/repos.json}"
@@ -97,8 +110,9 @@ pull_requests_done=0
 pushed_sha=""
 # Set after each push; the next repository waits STAGGER_SECONDS before reading its HEAD.
 stagger_pending=false
-# update_repo returns this when the token cannot read the canary repository's Actions runs.
+# These update_repo failures stop the rollout rather than skipping one repository.
 ACTIONS_UNREADABLE=76
+PUSH_UNVERIFIED=77
 
 failures_file=$(mktemp)
 
@@ -387,38 +401,46 @@ LABELS
   echo "  ✓ All four release-intent labels exist in $repo"
 }
 
-# The bootstrap owns this branch and rebuilds it from the current default-branch HEAD on every run.
+# Only a newly created fixed ref is eligible for a proposal in this run.
 open_bootstrap_pull_request() {
   local repo="$1" base="$2" sha="$3" message="$4"
-  local branch="bootstrap/common-workflows" ref_error ref_response prs pr number url
-  pushed_sha=""
-  ref_error=$(mktemp)
-  if ! ref_response=$(gh api -X POST "repos/Cratis/$repo/git/refs" \
-    -f ref="refs/heads/$branch" -f sha="$sha" 2>"$ref_error"); then
-    if grep -q 'HTTP 422' "$ref_error" \
-      && grep -Eqi 'reference already exists|already_exists' <<<"$ref_response $(cat "$ref_error")"; then
-      rm -f "$ref_error"
-      gh api -X PATCH "repos/Cratis/$repo/git/refs/heads/$branch" \
-        -f sha="$sha" -F force=true >/dev/null || return 1
+  local branch="bootstrap/common-workflows" path response error pr number url
+  error=$(mktemp)
+  if ! response=$(gh api -X POST "repos/Cratis/$repo/git/refs" \
+    -f ref="refs/heads/$branch" -f sha="$sha" 2>"$error"); then
+    if grep -q 'HTTP 422' "$error" && { grep -Fqi 'Reference already exists' "$error" ||
+      jq -e '.message == "Reference already exists" or any(.errors[]?; .resource == "Reference" and .code == "already_exists")' \
+        <<<"$response" >/dev/null 2>&1; }; then
+      echo "::error::Cratis/$repo already has a $branch proposal branch. Merge the proposal and remove its branch, or delete the branch, before the next rollout run."
     else
-      echo "    API error: $ref_response $(cat "$ref_error")"
-      rm -f "$ref_error"
-      return 1
+      echo "::error::Could not create the proposal branch in Cratis/$repo; no pull request was created."
     fi
-  else
-    rm -f "$ref_error"
+    rm -f "$error"
+    return 1
+  fi
+  rm -f "$error"
+  if [ "$(ref_commit "$branch" "$response")" != "$sha" ]; then
+    echo "  Proposal ref creation returned an unexpected identity."
+    return 1
   fi
 
-  prs=$(gh api "repos/Cratis/$repo/pulls?head=Cratis:$branch&state=open") || return 1
-  pr=$(printf '%s' "$prs" | jq -c --arg base "$base" \
-    '[.[] | select(.base.ref == $base)][0] // empty') || return 1
-  if [ -z "$pr" ]; then
-    pr=$(gh api -X POST "repos/Cratis/$repo/pulls" \
-      -f head="$branch" -f base="$base" -f title="$message" \
-      -f body="The default branch's rules require checks, so the bootstrap proposes its change as a pull request.") || return 1
+  if ! path=$(branch_path "$branch") ||
+    ! response=$(gh api "repos/Cratis/$repo/git/ref/heads/$path") ||
+    [ "$(ref_commit "$branch" "$response")" != "$sha" ]; then
+    echo "::error::Could not verify the new proposal branch in Cratis/$repo; no pull request was created."
+    return 1
   fi
-  number=$(printf '%s' "$pr" | jq -er '.number') || return 1
-  url=$(printf '%s' "$pr" | jq -er '.html_url') || return 1
+  pr=$(gh api -X POST "repos/Cratis/$repo/pulls" \
+    -f head="$branch" -f base="$base" -f title="$message" \
+    -f body="The default branch's rules require checks, so the bootstrap proposes its change as a pull request.") || return 1
+  if ! jq -e --arg repository "Cratis/$repo" --arg base "$base" --arg branch "$branch" --arg sha "$sha" '
+    .state == "open" and .base.repo.full_name == $repository and .base.ref == $base and
+    .head.repo.full_name == $repository and .head.ref == $branch and .head.sha == $sha' <<<"$pr" >/dev/null; then
+    echo "  The pull request identity does not match the proposal; leaving it unchanged."
+    return 1
+  fi
+  number=$(jq -er '.number | select(type == "number" and . > 0 and floor == .)' <<<"$pr") || return 1
+  url=$(jq -er '.html_url' <<<"$pr") || return 1
   if ! gh api -X POST "repos/Cratis/$repo/labels" -f name=no-release -f color=ededed >/dev/null; then
     echo "  ⚠ Could not create no-release label in $repo; trying to apply the existing label"
   fi
@@ -426,7 +448,7 @@ open_bootstrap_pull_request() {
     gh api -X POST "repos/Cratis/$repo/issues/$number/labels" --input - >/dev/null || return 1
 
   pull_requests_done=$((pull_requests_done + 1))
-  echo "  ✓ Opened/updated pull request $url in $repo: $message"
+  echo "  ✓ Prepared pull request $url in $repo: $message"
 }
 
 # ================================================================
@@ -565,9 +587,8 @@ update_repo() {
   # 1. Get default branch and HEAD SHA
   # ----------------------------------------------------------------
   repo_info_error=$(mktemp)
-  default_branch=$(gh api "repos/Cratis/$repo" \
-    --jq '.default_branch' 2>"$repo_info_error" || true)
-  if [ -z "$default_branch" ]; then
+  if ! default_branch=$(gh api "repos/Cratis/$repo" \
+    --jq '.default_branch | select(type == "string" and length > 0)' 2>"$repo_info_error") || [ -z "$default_branch" ]; then
     repo_info_api_error=$(cat "$repo_info_error" 2>/dev/null || true)
     echo "  ⚠ Could not get default branch for $repo, skipping"
     [ -n "$repo_info_api_error" ] && echo "    API error: $repo_info_api_error"
@@ -586,18 +607,12 @@ update_repo() {
       ;;
   esac
 
-  head_sha_error=$(mktemp)
-  _head_sha_resp=$(gh api "repos/Cratis/$repo/git/ref/heads/$default_branch" \
-    2>"$head_sha_error" || true)
-  head_sha=$(extract_sha "$_head_sha_resp" '.object.sha')
-  if [ -z "$head_sha" ]; then
-    head_sha_api_error=$(cat "$head_sha_error" 2>/dev/null || true)
-    echo "  ⚠ Could not get HEAD SHA for $repo ($default_branch branch not found), skipping"
-    [ -n "$head_sha_api_error" ] && echo "    API error: $head_sha_api_error"
-    rm -f "$head_sha_error"
+  if ! default_branch_path=$(branch_path "$default_branch") ||
+    ! _head_sha_resp=$(gh api "repos/Cratis/$repo/git/ref/heads/$default_branch_path") ||
+    ! head_sha=$(ref_commit "$default_branch" "$_head_sha_resp"); then
+    echo "  ⚠ Could not confirm the default branch ref for $repo, skipping"
     return 1
   fi
-  rm -f "$head_sha_error"
 
   # ----------------------------------------------------------------
   # 2. Get the commit's tree SHA
@@ -817,32 +832,40 @@ update_repo() {
   # 7. Push commit directly to the default branch
   # ----------------------------------------------------------------
   push_error=$(mktemp)
-  push_result=$(gh api -X PATCH "repos/Cratis/$repo/git/refs/heads/$default_branch" \
-    -f sha="$new_commit_sha" \
-    -F force=false \
-    2>"$push_error" || true)
-  updated_sha=$(extract_sha "$push_result" '.object.sha')
-
-  if [ -z "$updated_sha" ]; then
+  if push_result=$(gh api -X PATCH "repos/Cratis/$repo/git/refs/heads/$default_branch_path" \
+    -f sha="$new_commit_sha" -F force=false 2>"$push_error"); then
+    rm -f "$push_error"
+    if [ "$(ref_commit "$default_branch" "$push_result")" != "$new_commit_sha" ]; then
+      return "$PUSH_UNVERIFIED"
+    fi
+  else
     push_api_error=$(cat "$push_error" 2>/dev/null || true)
     push_msg=$(echo "$push_result" | jq -r '.message // empty' 2>/dev/null || true)
     echo "  ⚠ Could not push commit to $default_branch in $repo"
     [ -n "$push_api_error" ] && echo "    API error: $push_api_error"
     [ -n "$push_msg" ]       && echo "    GitHub message: $push_msg"
     rm -f "$push_error"
+    # Only a definite HTTP refusal permits continuing. The update may have been
+    # applied before a timeout, transport failure, or server error was reported.
+    local push_status
+    push_status=$(sed -nE 's/^gh: HTTP ([0-9]{3})$/\1/p; s/^.* \(HTTP ([0-9]{3})\)$/\1/p' <<<"$push_api_error" | tail -n 1)
+    case "$push_status" in
+      408|499) return "$PUSH_UNVERIFIED" ;;
+      4[0-9][0-9]) ;;
+      *) return "$PUSH_UNVERIFIED" ;;
+    esac
     if [ "$attempt" -eq 0 ] && grep -Eqi 'not a fast forward|not fast forward|non-fast-forward' <<<"$push_api_error $push_msg"; then
       echo "  Branch moved; retrying once from fresh HEAD"
       return 75
     fi
-    if grep -qi 'HTTP 422' <<<"$push_api_error" \
+    if [ "$push_status" = 422 ] \
       && grep -Eqi 'required status checks?|protected branch|Repository rule violations|ruleset' <<<"$push_api_error $push_msg"; then
       open_bootstrap_pull_request "$repo" "$default_branch" "$new_commit_sha" "$commit_message"
       return $?
     fi
     return 1
   fi
-  rm -f "$push_error"
-  pushed_sha="$updated_sha"
+  pushed_sha="$new_commit_sha"
 
   echo "  ✓ Pushed to $default_branch in $repo: $commit_message"
 }
@@ -853,6 +876,7 @@ mapfile -t ordered_repos <<<"$rollout"
 repos_processed=0
 canary_failed=""
 actions_unreadable=""
+push_unverified=""
 for repo in "${ordered_repos[@]}"; do
   [ -n "$repo" ] || continue
   repos_processed=$((repos_processed + 1))
@@ -865,6 +889,11 @@ for repo in "${ordered_repos[@]}"; do
   if [ "$result" -eq "$ACTIONS_UNREADABLE" ]; then
     echo "$repo" >> "$failures_file"
     actions_unreadable="$repo"
+    break
+  fi
+  if [ "$result" -eq "$PUSH_UNVERIFIED" ]; then
+    echo "$repo" >> "$failures_file"
+    push_unverified="$repo"
     break
   fi
   if [ "$result" -ne 0 ]; then echo "$repo" >> "$failures_file"; continue; fi
@@ -888,6 +917,10 @@ echo "Summary: $total_failures failure(s)"
 
 if [ -n "$actions_unreadable" ]; then
   echo "::error::Stopped before the canary Cratis/$actions_unreadable: grant PAT_WORKFLOWS Actions: Read. No repository was changed."
+  exit 1
+fi
+if [ -n "$push_unverified" ]; then
+  echo "::error::Could not verify the default branch update in Cratis/$push_unverified. The branch may have changed; inspect it before resuming the rollout."
   exit 1
 fi
 if [ -n "$canary_failed" ]; then
