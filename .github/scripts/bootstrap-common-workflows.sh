@@ -848,7 +848,7 @@ update_repo() {
     # Only a definite HTTP refusal permits continuing. The update may have been
     # applied before a timeout, transport failure, or server error was reported.
     local push_status
-    push_status=$(sed -nE 's/^gh: HTTP ([0-9]{3})$/\1/p; s/^.* \(HTTP ([0-9]{3})\)$/\1/p' <<<"$push_api_error")
+    push_status=$(sed -nE 's/^gh: HTTP ([0-9]{3})$/\1/p; s/^.* \(HTTP ([0-9]{3})\)$/\1/p' <<<"$push_api_error" | tail -n 1)
     case "$push_status" in
       408|499) return "$PUSH_UNVERIFIED" ;;
       4[0-9][0-9]) ;;

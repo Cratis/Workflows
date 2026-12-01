@@ -461,6 +461,24 @@ class BootstrapRolloutTests(unittest.TestCase):
                 self.assertIn('pull requests opened/updated: 0', out)
                 self.assertNotIn('proposal_heads', self.state['repos']['Alpha'])
 
+    def test_timeout_statuses_stop_the_whole_rollout(self):
+        for error in ['gh: Request Timeout (HTTP 408)', 'gh: Client Closed Request (HTTP 499)']:
+            with self.subTest(error=error):
+                self.initialize(['Alpha', 'Beta'])
+                self.reject_push(error)
+                self.run_bootstrap(['Alpha', 'Beta'], expected=1)
+                self.assertEqual(self.touched('Beta'), [])
+                self.assertEqual(self.state['repos']['Beta']['head'], 'a' * 40)
+
+    def test_a_definite_4xx_fails_only_that_repository(self):
+        # The last reported status decides, even when gh printed an earlier one.
+        self.initialize(['Alpha', 'Beta'])
+        self.reject_push('gh: Service unavailable (HTTP 503)\ngh: Forbidden (HTTP 403)')
+        out = self.run_bootstrap(['Alpha', 'Beta'], expected=1)
+        self.assertRegex(out, r'Summary:\s+1 failure\(s\)')
+        self.assertEqual(self.state['repos']['Alpha']['head'], 'a' * 40)
+        self.assertNotEqual(self.state['repos']['Beta']['head'], 'a' * 40)
+
     def test_non_fast_forward_is_retried_before_considering_the_rule_fallback(self):
         self.initialize(['Alpha'])
         self.reject_push('gh: Not a fast forward; protected branch (HTTP 422)')

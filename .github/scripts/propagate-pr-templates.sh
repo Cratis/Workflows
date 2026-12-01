@@ -105,8 +105,9 @@ rm -f "$tree_sha_error"
 
 subtree_error=$(mktemp)
 subtree=$(gh api "repos/Cratis/${repo}/git/trees/${tree_sha}?recursive=1" \
-  2>"$subtree_error" || true)
-if [ -z "$subtree" ]; then
+  2>"$subtree_error") && subtree_ok=true || subtree_ok=false
+if [ "$subtree_ok" != "true" ] \
+  || ! jq -e '.truncated == false and (.tree | type == "array")' <<<"$subtree" >/dev/null 2>&1; then
   subtree_api_error=$(cat "$subtree_error" 2>/dev/null || true)
   echo "::error::Could not get tree for ${repo}"
   [ -n "$subtree_api_error" ] && echo "  API error: $subtree_api_error"
@@ -151,11 +152,12 @@ while IFS=' ' read -r src_path src_sha; do
   # itself succeeded (non-empty JSON response), not whether content is empty.
   blob_error=$(mktemp)
   blob_resp=$(gh api "repos/${source_repo}/git/blobs/${src_sha}" \
-    2>"$blob_error" || true)
+    2>"$blob_error") && blob_ok=true || blob_ok=false
   blob_api_error=$(cat "$blob_error" 2>/dev/null || true)
   rm -f "$blob_error"
 
-  if [ -z "$blob_resp" ]; then
+  if [ "$blob_ok" != "true" ] \
+    || ! jq -e '(.content | type == "string") and .encoding == "base64"' <<<"$blob_resp" >/dev/null 2>&1; then
     echo "::error::Could not fetch blob for ${src_path} from ${source_repo}"
     [ -n "$blob_api_error" ] && echo "  API error: $blob_api_error"
     exit 1
@@ -181,6 +183,10 @@ while IFS=' ' read -r src_path src_sha; do
   if [ -z "$target_blob_sha" ]; then
     echo "::error::Could not create blob for ${src_path} in ${repo}"
     [ -n "$target_blob_api_error" ] && echo "  API error: $target_blob_api_error"
+    exit 1
+  fi
+  if [ "$target_blob_sha" != "$src_sha" ]; then
+    echo "::error::Blob for ${src_path} in ${repo} (${target_blob_sha}) does not match source ${src_sha}; refusing to write"
     exit 1
   fi
 

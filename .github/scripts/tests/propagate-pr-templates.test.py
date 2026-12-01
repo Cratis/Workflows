@@ -68,6 +68,9 @@ elif endpoint.startswith(source + '/git/trees/'):
     oid = endpoint.split('/')[-1].split('?')[0]
     assert oid in s['source_content'] and endpoint.endswith('?recursive=1')
     result = {'truncated': False, 'tree': [{'type': 'blob', 'path': path, 'sha': blob(s['source_content'][oid].encode())}]}
+elif endpoint.startswith(source + '/git/blobs/') and mode == 'source-blob-fails':
+    print('{"message":"Forbidden","status":"403"}')
+    sys.exit(1)
 elif endpoint.startswith(source + '/git/blobs/'):
     content = next(data.encode() for data in s['source_content'].values() if blob(data.encode()) == endpoint.split('/')[-1])
     result = {'sha': blob(content), 'encoding': 'base64', 'content': base64.b64encode(content).decode()}
@@ -76,10 +79,14 @@ elif method == 'GET' and endpoint.startswith(target + '/git/commits/'):
     result = {'tree': {'sha': s['target_tree']}}
 elif method == 'GET' and endpoint.startswith(target + '/git/trees/'):
     assert endpoint.endswith('/' + s['target_tree'] + '?recursive=1')
-    result = {'truncated': False, 'tree': s['trees'][s['target_tree']]}
+    if mode == 'target-tree-fails':
+        print('{"message":"Server Error"}')
+        sys.exit(1)
+    result = {'truncated': mode == 'target-tree-truncated', 'tree': s['trees'][s['target_tree']]}
 elif method == 'POST' and endpoint == target + '/git/blobs':
     data = base64.b64decode(body['content'])
     oid = blob(data)
+    if mode == 'blob-mismatch': oid = '9' * 40
     s['blobs'][oid] = data.decode()
     result = {'sha': oid}
 elif method == 'POST' and endpoint == target + '/git/trees':
@@ -185,6 +192,15 @@ class Propagate(unittest.TestCase):
                     self.assertIn(self.state['target'], self.state['commits'])
                 if mode.startswith('wrong') or mode == 'failed-read':
                     self.assertEqual(self.state['commits'], {})
+
+    def test_unreadable_source_blob_or_target_tree_or_mismatched_blob_writes_nothing(self):
+        for mode in ['source-blob-fails', 'blob-mismatch', 'target-tree-fails', 'target-tree-truncated']:
+            with self.subTest(mode=mode):
+                self.fresh(mode)
+                self.run_script(result=1)
+                self.assertEqual(self.patches(), [])
+                self.assertEqual(self.state['commits'], {})
+                self.assertEqual(self.state['target'], TARGET)
 
 
 if __name__ == '__main__':
