@@ -35,9 +35,6 @@ on:
       - ".github/scripts/bootstrap-common-workflows.sh"
   workflow_dispatch:
 
-permissions:
-  contents: read
-
 env:
   # Repositories to skip when bootstrapping.
   # Workflows  - this repo; it holds the reusable workflows themselves
@@ -76,6 +73,10 @@ env:
 
 jobs:
   bootstrap:
+    permissions:
+      contents: read
+      statuses: write
+      actions: read
     runs-on: ubuntu-latest
     # A slow run waits up to 45 minutes for the canary and then staggers the other repositories over 10–15
     # minutes; 90 minutes leaves room for that and still bounds a hung run.
@@ -125,6 +126,9 @@ jobs:
       - name: Bootstrap common workflows in all repositories
         env:
           GH_TOKEN: ${{ secrets.PAT_WORKFLOWS }}
+          STATUS_TOKEN: ${{ github.token }}
+          WORKFLOWS_SHA: ${{ github.sha }}
+          WORKFLOWS_RUN_ID: ${{ github.run_id }}
           REPOS_FILE: ${{ github.workspace }}/repos.json
           REPOS_IGNORE: ${{ env.REPOS_TO_IGNORE }}
         run: |
