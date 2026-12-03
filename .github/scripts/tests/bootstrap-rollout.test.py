@@ -363,18 +363,50 @@ class BootstrapRolloutTests(unittest.TestCase):
         self.assertEqual(self.state['repos']['Fundamentals']['head'], sha)
         self.assertEqual(self.statuses(), before)
 
-    def test_recorded_canary_without_a_verified_push_or_recheck_stops_rollout(self):
+    def test_landed_red_canary_still_blocks_after_a_refusal_or_pull_request(self):
         names = ['Alpha', 'Fundamentals']
-        for error in ('Forbidden (HTTP 403)', 'Required status checks (HTTP 422)', 'Not a fast forward (HTTP 422)'):
+        for error, opens_pr in (('Forbidden (HTTP 403)', False), ('Required status checks (HTTP 422)', True),
+                                ('Not a fast forward (HTTP 422)', False)):
             with self.subTest(error=error):
-                self.initialize(names)
+                self.initialize(names, runs={'Alpha': [[run('completed', 'failure')]]})
                 sha = self.record_canary(REVISION, 'Alpha', 'failure')
                 self.reject_push(error)
                 self.run_bootstrap(names, expected=1)
                 self.assertFalse(self.touched('Fundamentals'))
                 self.assertEqual(self.state['events'], [])
+                self.assertEqual(bool(self.state['repos']['Alpha'].get('pulls')), opens_pr)
+                self.assertTrue(any(f'repos/Cratis/Alpha/actions/runs?head_sha={sha}&per_page=100' in call
+                                    for call in self.touched('Alpha')))
+                self.assertEqual(self.state['run_reads'], {'Alpha': 1})
                 self.assertEqual(self.statuses()[0]['state'], 'failure')
                 self.assertEqual(self.statuses()[0]['target_url'], f'https://github.com/Cratis/Alpha/commit/{sha}')
+
+    def test_pending_pull_request_commit_never_landed_so_next_repo_becomes_canary(self):
+        names = ['Alpha', 'Beta']
+        self.initialize(names)
+        error = 'Required status checks (HTTP 422)'
+        self.reject_push(error)
+        self.run_bootstrap(['Alpha'])
+        alpha = self.state['repos']['Alpha']
+        sha = alpha['proposal_heads']['bootstrap/common-workflows']
+        self.assertEqual([(status['state'], status['target_url']) for status in self.statuses()], [
+            ('pending', f'https://github.com/Cratis/Alpha/commit/{sha}'),
+        ])
+        self.assertNotEqual(alpha['head'], sha)
+        self.assertEqual(len(alpha['pulls']), 1)
+
+        self.reject_push(error)
+        # The proposal branch already exists. Its per-repo error must not stop Beta's rollout.
+        self.run_bootstrap(names, expected=1, CANARY_SETTLE_SECONDS='0')
+        self.assertEqual(self.state['repos']['Alpha']['head'], alpha['head'])
+        self.assertEqual(self.state['repos']['Alpha']['pulls'], alpha['pulls'])
+        self.assertEqual(self.state['repos']['Alpha']['proposal_heads'], alpha['proposal_heads'])
+        self.assertTrue(any(f'repos/Cratis/Alpha/compare/{sha}...main' in call for call in self.touched('Alpha')))
+        self.assertEqual(self.state['events'], ['push Beta'])
+        self.assertEqual(self.state['run_reads'], {'Beta': 1})
+        self.assertEqual(self.statuses()[0]['state'], 'success')
+        self.assertEqual(self.statuses()[0]['target_url'],
+                         f'https://github.com/Cratis/Beta/commit/{self.state["repos"]["Beta"]["head"]}')
 
     def test_absent_or_ignored_recorded_repository_stops_rollout(self):
         for missing in (True, False):
@@ -382,7 +414,8 @@ class BootstrapRolloutTests(unittest.TestCase):
                 names = ['Alpha', 'Fundamentals']
                 self.initialize(names)
                 self.record_canary(REVISION, 'Fundamentals', 'failure')
-                out = self.run_bootstrap(['Alpha'] if missing else names, expected=1, REPOS_IGNORE='["Fundamentals"]')
+                out = self.run_bootstrap(['Alpha'] if missing else names, expected=1,
+                                         REPOS_IGNORE='[]' if missing else '["Fundamentals"]')
                 self.assertFalse(self.touched('Alpha'))
                 self.assertEqual(self.state['events'], [])
                 self.assertEqual([status['state'] for status in self.statuses()], ['failure'])

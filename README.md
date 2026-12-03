@@ -1568,8 +1568,10 @@ A run does not start every push-triggered workflow in every repository at once
   revision and the last 20 bootstrap runs on `main` governs the rollout. If it
   is unresolved, the job re-checks that canary before pushing to other repos,
   even if the recorded repo is now up to date. A verified push to that repo
-  replaces the canary; an error or a pull request instead of a push stops the
-  rollout. The rollout also stops if the recorded repo is absent or ignored.
+  replaces the canary. Without a push, the job checks the recorded commit
+  against the default branch: if it never landed, the rollout can continue;
+  if it landed, its runs must pass. The job stops when it cannot verify where
+  the commit landed or when the recorded repo is absent or ignored.
   To resume a failed rollout, rerun or fix the canary's failed runs. As a reviewed
   override, a maintainer can post `success` to the same context on the Workflows
   revision being retried, keeping the recorded canary commit as the target URL.

@@ -698,9 +698,9 @@ if [ -n "$probe_repo" ]; then
 fi
 
 update_repo() {
-  local repo="$1" attempt="$2"
+  local repo="$1" attempt="$2" default_branch_path
   pushed_sha=""
-  up_to_date_branch=""
+  confirmed_branch_path=""
   # Skip repos in the ignore list
   if echo "$repos_ignore" | jq -e --arg r "$repo" 'index($r) != null' >/dev/null 2>&1; then
     echo "Skipping $repo (in ignore list)"
@@ -747,6 +747,7 @@ update_repo() {
     echo "  ⚠ Could not confirm the default branch ref for $repo, skipping"
     return 1
   fi
+  confirmed_branch_path="$default_branch_path"
 
   # ----------------------------------------------------------------
   # 2. Get the commit's tree SHA
@@ -889,7 +890,6 @@ update_repo() {
 
   if [ "$has_changes" != "true" ]; then
     echo "  ℹ No changes needed for $repo"
-    up_to_date_branch="$default_branch_path"
     return 0
   fi
 
@@ -1044,10 +1044,10 @@ for repo in "${ordered_repos[@]}"; do
     rm -f "$failures_file"
     exit 1
   fi
-  # The outstanding canary must either be rechecked (or confirmed absent from the default branch),
-  # or replaced by a verified push. Any other outcome, including a pull request, stops the rollout.
+  # Without a verified replacement push, resolve the outstanding canary against the default branch.
+  # A definite refusal or pull request does not tell us whether the earlier commit landed.
   if is_recorded_canary "$repo" && [ -z "$pushed_sha" ]; then
-    if [ "$result" -ne 0 ] || [ -z "$up_to_date_branch" ] || ! recheck_recorded_canary "$up_to_date_branch"; then
+    if [ -z "$confirmed_branch_path" ] || ! recheck_recorded_canary "$confirmed_branch_path"; then
       echo "$repo" >> "$failures_file"
       canary_failed="$repo"
       break
