@@ -587,6 +587,14 @@ Any added, removed, renamed, or retagged target rejects apply before deleting.
 An empty approved manifest cannot authorize apply. There is no bypass input.
 The closed state is checked again before each deletion.
 
+Automatic callers also confirm the PR is still closed. Cleanup reads the pull request
+with `PAT_WORKFLOWS` (`PACKAGE_CLEANUP_TOKEN` only when `PAT_WORKFLOWS` is empty) before
+the inventory and again before each deletion, so a queued, delayed or rerun closed-event
+run cannot delete the packages of a PR that was reopened. If the PR is open again, cleanup
+is skipped with a notice (its next `closed` event cleans up). If the PR cannot be read
+(HTTP 401/403/404), the run warns and deletes nothing. If the PR is reopened during
+deletion, the run stops and fails, listing the versions already deleted.
+
 **Recovery and limitations:** Packages APIs are not transactional. Publication,
 retagging, repository transfers, PR reopening, and permissions can race the last
 check; coordinate/quiesce publishers before applying. A 404 alone does not prove
@@ -607,7 +615,8 @@ The environment protects the manual job as configured, but repository/organizati
 secret availability and trusted workflow writers remain security boundaries.
 Reusable automatic callers retain their existing `pull_request` + `PAT_WORKFLOWS`
 contract and apply behavior, without requiring manual manifests or an environment.
-They must invoke cleanup only for the intended closed PR.
+They must invoke cleanup only for the intended closed PR; the reusable workflow
+re-verifies it with `PAT_WORKFLOWS` as described above.
 
 ### Offline verification
 
