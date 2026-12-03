@@ -406,8 +406,9 @@ jobs:
               deleted = 0
               done = []
               for target in plan["targets"]:
-                  verify_closed(pr_api, repository, pr, done)
                   verify_target(api, target, repository, pr)
+                  # Last read before the DELETE, so a reopen during verify_target is caught.
+                  verify_closed(pr_api, repository, pr, done)
                   # A DELETE 404 is ambiguous: reconcile it exactly as a 204.
                   # Other failures stop immediately; no blind DELETE retry.
                   api.request("DELETE", target["delete_endpoint"], allowed=(204, 404))

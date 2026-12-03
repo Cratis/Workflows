@@ -650,13 +650,32 @@ class CleanupTests(unittest.TestCase):
         result = self.run_cleanup(api, GH_TOKEN="", PACKAGE_CLEANUP_TOKEN=CLEANUP_TOKEN)
         self.assertEqual(result[0], 0, result[2])
 
+    def test_automatic_pr_reopened_during_verify_target_is_not_deleted(self):
+        for versions in [[version(123)], [version(123), version(124)]]:
+            api = FakeAPI()
+            api.versions[("nuget", "Cratis.Test")] = versions
+            reads = []
+            def hook(method, endpoint):
+                if method == "GET" and endpoint.endswith("/versions/123"):
+                    reads.append(endpoint)
+                    if len(reads) == 2:  # the per-target verify inside the delete loop
+                        api.closed = False
+            api.hook = hook
+            status, _, output, api = self.run_cleanup(api)
+            self.assertEqual(status, 1, output)
+            self.assertEqual(api.deletes, [])
+            self.assertNotIn("Cleanup verified:", output)
+
     def test_neither_token_appears_in_plan_or_output_for_automatic_apply(self):
+        pat = "ghp_" + "A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6Q7r8"
+        classic = "ghp_" + "Z9y8X7w6V5u4T3s2R1q0P9o8N7m6L5k4J3i2"
         api = FakeAPI()
-        api.expected_token = CLEANUP_TOKEN
-        api.expected_pr_token = TOKEN
-        status, plan, output, _ = self.run_cleanup(api, PACKAGE_CLEANUP_TOKEN=CLEANUP_TOKEN)
+        api.expected_token = classic
+        api.expected_pr_token = pat
+        status, plan, output, _ = self.run_cleanup(
+            api, GH_TOKEN=pat, PACKAGE_CLEANUP_TOKEN=classic)
         self.assertEqual(status, 0, output)
-        for secret in [TOKEN, CLEANUP_TOKEN]:
+        for secret in [pat, classic]:
             self.assertNotIn(secret, json.dumps(plan))
             self.assertNotIn(secret, output)
 
