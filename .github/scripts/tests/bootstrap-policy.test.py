@@ -52,7 +52,30 @@ def tree_id(entries):
     sha = oid(entries)
     s['trees'][sha] = entries
     return sha
-if method == 'GET' and '/actions/runs?' in endpoint:
+workflows = 'repos/Cratis/Workflows/'
+assert os.environ['GH_TOKEN'] == ('job-token-fixture' if endpoint.startswith(workflows) else 'pat-fixture')
+if method == 'POST' and endpoint.startswith(workflows + 'statuses/'):
+    statuses = s['statuses'].setdefault(endpoint.split('/')[-1], [])
+    status_id = 1 + max((status['id'] for entries in s['statuses'].values() for status in entries), default=0)
+    statuses.insert(0, dict(fields, id=status_id, created_at='2026-01-01T00:00:00Z'))
+    result = statuses[0]
+elif method == 'GET' and endpoint.startswith(workflows + 'commits/') and endpoint.endswith('/statuses'):
+    result = [s['statuses'].get(endpoint.split('/')[-2], [])]
+elif method == 'GET' and endpoint.startswith(workflows + 'actions/workflows/'):
+    result = {'workflow_runs': s['recent_runs']}
+elif method == 'GET' and '/compare/' in endpoint:
+    sha, branch = endpoint.split('/compare/')[1].split('...')
+    assert branch == 'main'
+    if sha == s['head']:
+        result = {'status': 'identical'}
+    elif sha not in s['commits']:
+        error = 'Not Found (HTTP 404)'
+    else:
+        head = s['head']
+        while head and head != sha:
+            head = next(iter(s['commits'][head].get('parents', [])), None)
+        result = {'status': 'ahead' if head else 'diverged'}
+elif method == 'GET' and '/actions/runs?' in endpoint:
     # The canary wait: this repository's commit starts no workflow runs.
     result = {'total_count':0,'workflow_runs':[]}
 elif method == 'GET' and endpoint.count('/') == 2:
@@ -158,6 +181,8 @@ class BootstrapPolicyTests(unittest.TestCase):
         (self.directory / 'repos.json').write_text('["Example"]')
         self.env = {**os.environ, 'PATH': str(self.directory) + os.pathsep + os.environ['PATH'],
                     'STUB_STATE': str(self.state_file), 'REPOS_FILE': str(self.directory / 'repos.json'),
+                    'GH_TOKEN': 'pat-fixture', 'STATUS_TOKEN': 'job-token-fixture',
+                    'WORKFLOWS_SHA': 'd'*40, 'WORKFLOWS_RUN_ID': '123',
                     'GITHUB_WORKSPACE': str(self.directory), 'REPOS_IGNORE': '[]', 'TMPDIR': str(self.directory),
                     'SLEEP_CMD': 'true', 'CANARY_SETTLE_SECONDS': '0'}
 
@@ -170,7 +195,8 @@ class BootstrapPolicyTests(unittest.TestCase):
             blobs[sha] = base64.b64encode(content.encode()).decode()
             entries.append({'path': path, 'sha': sha, 'mode': '100644', 'type': 'blob'})
         state = {'blobs': blobs, 'head': 'a'*40, 'commits': {'a'*40: {'tree': {'sha': 'b'*40}}},
-                 'trees': {'b'*40: entries}, 'calls': [], 'tree_writes': [], 'patches': 0, **options}
+                 'trees': {'b'*40: entries}, 'calls': [], 'tree_writes': [], 'patches': 0,
+                 'statuses': {}, 'recent_runs': [], **options}
         self.state_file.write_text(json.dumps(state))
 
     def run_bootstrap(self, expected=0):

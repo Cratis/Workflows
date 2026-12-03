@@ -1571,14 +1571,27 @@ A run does not start every push-triggered workflow in every repository at once
   times in a row. A canary that starts no run within `CANARY_SETTLE_SECONDS`
   (default 300) is logged and the rollout continues. Reading the runs needs the PAT's
   **Actions: Read** permission.
+- **Canary record.** The job records `pending` before updating the canary's branch,
+  then records `success` or `failure` under `bootstrap-common-workflows/canary`
+  on the Workflows revision. The latest status by creation time across this
+  revision and the last 20 bootstrap runs on `main` governs the rollout. If it
+  is unresolved, the job re-checks that canary before pushing to other repos,
+  even if the recorded repo is now up to date. A verified push to that repo
+  replaces the canary. Without a push, the job checks the recorded commit
+  against the default branch: if it never landed, the rollout can continue;
+  if it landed, its runs must pass. The job stops when it cannot verify where
+  the commit landed or when the recorded repo is absent or ignored.
+  To resume a failed rollout, rerun or fix the canary's failed runs. As a reviewed
+  override, a maintainer can post `success` to the same context on the Workflows
+  revision being retried, keeping the recorded canary commit as the target URL.
 - **CI runs everywhere.** No bootstrap commit carries a CI skip token, so every
   repository's main CI runs on its bootstrap commit and catches a wrapper that
   breaks there ([#253](https://github.com/Cratis/Workflows/issues/253)).
 - **Stagger.** After each push, the next repository waits `STAGGER_SECONDS`
-  (default 20) before its HEAD is read. A run with nothing to change waits for no
-  canary.
+  (default 20) before its HEAD is read. A run with nothing to change and no
+  unresolved canary waits for no canary.
 
-The workflow sets none of these, so the script's defaults apply; they are
+The workflow leaves the rollout timing and preference at their defaults; they are
 environment variables of `.github/scripts/bootstrap-common-workflows.sh`.
 `python3 -B .github/scripts/tests/bootstrap-rollout.test.py` exercises the rollout
 offline with a fake `gh` and a recording `SLEEP_CMD`.
