@@ -310,6 +310,14 @@ jobs:
                               f"{len(deleted)} version(s): {', '.join(deleted) if deleted else 'none'}")
               require(is_closed(pull, repository, pr), message)
 
+          def require_public_repository(api, repository):
+              message = "Manual cleanup only supports public repositories"
+              try:
+                  metadata = api.get(f"repos/{repository}")
+              except Exception:
+                  raise CleanupError(message) from None
+              require(isinstance(metadata, dict) and metadata.get("visibility") == "public", message)
+
           def main():
               token = os.environ.get("PACKAGE_CLEANUP_TOKEN", "").strip() or os.environ.get("GH_TOKEN", "").strip()
               require(bool(token.strip()), "PACKAGE_CLEANUP_TOKEN or PAT_WORKFLOWS is required")
@@ -337,9 +345,11 @@ jobs:
               api = API(token)
               pr_token = os.environ.get("GH_TOKEN", "").strip() or os.environ.get("PACKAGE_CLEANUP_TOKEN", "").strip()
               pr_api = API(pr_token)
-              if manual and not dry_run:
-                  verify_closed(pr_api, repository, pr)
-              if not manual:
+              if manual:
+                  require_public_repository(api, repository)
+                  if not dry_run:
+                      verify_closed(pr_api, repository, pr)
+              else:
                   # A queued, delayed or rerun closed-event run must not clean up a reopened PR.
                   status, pull = read_pull(pr_api, repository, pr, tolerated=(401, 403, 404))
                   if status != 200:
@@ -391,6 +401,9 @@ jobs:
               rendered = json.dumps(plan, indent=2, sort_keys=True)
               require(token not in rendered and pr_token not in rendered, "Refusing to publish a plan containing credential material")
               Path(os.environ["PLAN_PATH"]).write_text(rendered + "\n")
+              if manual:
+                  with open(os.environ["GITHUB_OUTPUT"], "a") as outputs:
+                      outputs.write("manual_plan_written=true\n")
               print(rendered)
               if os.environ.get("GITHUB_STEP_SUMMARY"):
                   with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as summary:
@@ -439,7 +452,9 @@ jobs:
                   sys.exit(1)
           PY
       - name: Preserve inventory and restore endpoints
-        if: ${{ always() && steps.cleanup.outcome != 'skipped' }}
+        if: >-
+          ${{ always() && steps.cleanup.outcome != 'skipped' &&
+              (github.event_name != 'workflow_dispatch' || steps.cleanup.outputs.manual_plan_written == 'true') }}
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
           name: cleanup-plan-${{ github.run_id }}-${{ github.run_attempt }}

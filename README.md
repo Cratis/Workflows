@@ -545,7 +545,8 @@ manual apply and other workflows using that secret still fail.
 Dispatch **Cleanup PR Artifacts in Cratis/Workflows**, not the caller repository.
 No reopen/close event is needed. One run addresses exactly one repository and PR;
 there is no fleet mode. Manual runs are restricted to `refs/heads/main` and default
-to `dry_run: true`. Before enabling manual use, configure the Workflows environment
+to `dry_run: true`. Manual runs support public repositories only.
+Before enabling manual use, configure the Workflows environment
 `pr-package-cleanup` with required reviewers and a `main`-only deployment rule.
 This workflow does not create or change environments or secrets.
 

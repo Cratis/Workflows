@@ -24,6 +24,7 @@ PROGRAM = SHELL.split("python3 - <<'PY'\n", 1)[1].rsplit("\nPY", 1)[0]
 TOKEN = "fake-credential-never-log-this"
 CLEANUP_TOKEN = "fake-dedicated-cleanup-credential-never-log-this"
 REPOSITORY = "Cratis/Chronicle"
+REPOSITORY_ENDPOINT = f"repos/{REPOSITORY}"
 
 
 def package(kind="nuget", name="Cratis.Test", repository=REPOSITORY, identity=1):
@@ -55,6 +56,7 @@ class FakeAPI:
         self.delete_status = 204
         self.keep_deleted = False
         self.closed = True
+        self.visibility = "public"
         self.expected_token = TOKEN
         self.expected_pr_token = None
 
@@ -76,6 +78,9 @@ class FakeAPI:
             return override
         parsed = urllib.parse.urlsplit(endpoint)
         parts = [urllib.parse.unquote(part) for part in parsed.path.split("/")]
+        if endpoint == REPOSITORY_ENDPOINT:
+            assert method == "GET"
+            return Response({"full_name": REPOSITORY, "visibility": self.visibility})
         if parts[:2] == ["repos", "Cratis"]:
             assert method == "GET" and parts == ["repos", "Cratis", "Chronicle", "pulls", "42"]
             return Response({"number": 42, "state": "closed" if self.closed else "open",
@@ -119,7 +124,7 @@ class FakeAPI:
 
 
 class CleanupTests(unittest.TestCase):
-    def run_cleanup(self, api=None, manual=False, expected_summary=None, **environment):
+    def run_cleanup(self, api=None, manual=False, expected_summary=None, expected_outputs=None, **environment):
         api = api or FakeAPI()
         env = {"GH_TOKEN": TOKEN, "CALLER_REPO": REPOSITORY, "PR_NUMBER": "42",
                "EVENT_NAME": "pull_request", "WORKFLOW_REF": "refs/heads/main"}
@@ -129,7 +134,8 @@ class CleanupTests(unittest.TestCase):
         env.update(environment)
         with tempfile.TemporaryDirectory() as directory:
             env.update(PLAN_PATH=str(Path(directory) / "plan.json"),
-                       GITHUB_STEP_SUMMARY=str(Path(directory) / "summary.md"))
+                       GITHUB_STEP_SUMMARY=str(Path(directory) / "summary.md"),
+                       GITHUB_OUTPUT=str(Path(directory) / "output"))
             output = io.StringIO()
             with patch.dict(os.environ, env, clear=True), \
                     patch("urllib.request.build_opener", return_value=api), \
@@ -146,8 +152,14 @@ class CleanupTests(unittest.TestCase):
             for secret in [TOKEN, CLEANUP_TOKEN]:
                 self.assertNotIn(secret, output.getvalue())
                 self.assertNotIn(secret, summary)
-            if expected_summary is not None:
+            if expected_summary == "":
+                self.assertEqual(summary, "")
+            elif expected_summary is not None:
                 self.assertIn(expected_summary, summary)
+            if expected_outputs is not None:
+                outputs_path = Path(env["GITHUB_OUTPUT"])
+                outputs = outputs_path.read_text() if outputs_path.exists() else ""
+                self.assertEqual(outputs, expected_outputs)
             return status, plan, output.getvalue(), api
 
     def assert_failed_without_deletes(self, result):
@@ -514,13 +526,60 @@ class CleanupTests(unittest.TestCase):
             self.assert_failed_without_deletes(result)
             self.assertEqual(result[3].calls, [])
 
-    def test_manual_dry_run_has_zero_mutations_and_deterministic_plan(self):
-        first = self.run_cleanup(manual=True)
+    def test_manual_public_dry_run_has_zero_mutations_and_deterministic_plan(self):
+        api = FakeAPI()
+        api.expected_token = CLEANUP_TOKEN
+        first = self.run_cleanup(api, manual=True, PACKAGE_CLEANUP_TOKEN=CLEANUP_TOKEN,
+                                 expected_outputs="manual_plan_written=true\n")
         second = self.run_cleanup(manual=True)
         self.assertEqual(first[0], 0, first[2])
         self.assertEqual(first[1], second[1])
+        self.assertEqual(first[1]["targets"][0]["package_name"], "Cratis.Test")
+        self.assertEqual(first[3].calls[0], ("GET", REPOSITORY_ENDPOINT))
         self.assertEqual(first[3].deletes, [])
         self.assertTrue(all(method == "GET" for method, _ in first[3].calls))
+
+    def assert_manual_target_refused(self, api, **environment):
+        result = self.run_cleanup(api, manual=True, expected_summary="", expected_outputs="", **environment)
+        self.assert_failed_without_deletes(result)
+        _, plan, output, _ = result
+        self.assertIsNone(plan)
+        self.assertTrue(output.startswith("::error::"), output)
+        for detail in ["Cratis.Test", "1.0.0-pr42.1", "orgs/Cratis/packages"]:
+            self.assertNotIn(detail, output)
+        self.assertEqual(api.calls, [("GET", REPOSITORY_ENDPOINT)])
+
+    def test_manual_private_target_refused_in_dry_run_and_apply(self):
+        for environment in [{}, self.approved()]:
+            with self.subTest(apply=bool(environment)):
+                api = FakeAPI()
+                api.visibility = "private"
+                self.assert_manual_target_refused(api, **environment)
+
+    def test_manual_internal_or_indeterminate_visibility_is_refused(self):
+        for label, response in [
+            ("internal", Response({"visibility": "internal"})),
+            ("unknown", Response({"visibility": "unknown"})),
+            ("missing", Response({"private": False})),
+            ("non-object", Response([{"visibility": "public"}])),
+            ("malformed", Response(raw=b"Cratis.Test")),
+            *((str(status), Response(status=status)) for status in [302, 401, 403, 404, 500]),
+        ]:
+            with self.subTest(case=label):
+                api = FakeAPI()
+                api.hook = lambda method, endpoint: response if endpoint == REPOSITORY_ENDPOINT else None
+                self.assert_manual_target_refused(api)
+
+    def test_automatic_cleanup_does_not_check_repository_visibility(self):
+        for event in ["pull_request", "workflow_call"]:
+            with self.subTest(event=event):
+                api = FakeAPI()
+                api.visibility = "private"
+                status, plan, output, api = self.run_cleanup(api, EVENT_NAME=event)
+                self.assertEqual(status, 0, output)
+                self.assertNotIn(("GET", REPOSITORY_ENDPOINT), api.calls)
+                self.assertEqual([target["delete_endpoint"] for target in plan["targets"]], api.deletes)
+                self.assertEqual(len(api.deletes), 1)
 
     def test_manual_apply_requires_confirmation_manifest_and_main(self):
         for env in [{"DRY_RUN": "false"}, {"DRY_RUN": "bad"}, {"TARGET_REPO": ""},
@@ -560,7 +619,7 @@ class CleanupTests(unittest.TestCase):
             self.assert_failed_without_deletes(self.run_cleanup(manual=True, **env))
 
     def test_manual_approved_apply(self):
-        result = self.run_cleanup(manual=True, **self.approved())
+        result = self.run_cleanup(manual=True, expected_outputs="manual_plan_written=true\n", **self.approved())
         self.assertEqual(result[0], 0, result[2])
         self.assertEqual(len(result[3].deletes), 1)
         self.assertEqual(sum("/pulls/42" in e for _, e in result[3].calls), 2)
