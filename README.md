@@ -1562,14 +1562,23 @@ A run does not start every push-triggered workflow in every repository at once
   times in a row. A canary that starts no run within `CANARY_SETTLE_SECONDS`
   (default 300) is logged and the rollout continues. Reading the runs needs the PAT's
   **Actions: Read** permission.
+- **Canary record.** The job records `pending` before updating the canary's branch,
+  then records `success` or `failure` under `bootstrap-common-workflows/canary`
+  on the Workflows revision. A rerun re-checks an unresolved canary before
+  pushing to other repositories, even if that repo is now up to date. A new
+  Workflows revision can pick up an unresolved record from the previous run.
+  If the canary repo needs a change, its new commit becomes the canary instead.
+  To resume a failed rollout, rerun or fix the canary's failed runs. As a reviewed
+  override, a maintainer can post `success` to the same context on the Workflows
+  revision being retried, keeping the recorded canary commit as the target URL.
 - **CI runs everywhere.** No bootstrap commit carries a CI skip token, so every
   repository's main CI runs on its bootstrap commit and catches a wrapper that
   breaks there ([#253](https://github.com/Cratis/Workflows/issues/253)).
 - **Stagger.** After each push, the next repository waits `STAGGER_SECONDS`
-  (default 20) before its HEAD is read. A run with nothing to change waits for no
-  canary.
+  (default 20) before its HEAD is read. A run with nothing to change and no
+  unresolved canary waits for no canary.
 
-The workflow sets none of these, so the script's defaults apply; they are
+The workflow leaves the rollout timing and preference at their defaults; they are
 environment variables of `.github/scripts/bootstrap-common-workflows.sh`.
 `python3 -B .github/scripts/tests/bootstrap-rollout.test.py` exercises the rollout
 offline with a fake `gh` and a recording `SLEEP_CMD`.

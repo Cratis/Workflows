@@ -27,6 +27,8 @@
 #     elapsed and two consecutive reads show the same completed runs, since
 #     GitHub creates a commit's runs over several seconds. A canary that starts
 #     no run within CANARY_SETTLE_SECONDS is logged and the rollout proceeds.
+#     A rerun re-checks an unresolved canary recorded on this Workflows revision
+#     or the previous run's revision before rolling out to other repositories.
 #   - No commit carries a CI skip token: every repository's main CI runs on
 #     its bootstrap commit. After each push, the next repository waits
 #     STAGGER_SECONDS before its HEAD is read.
@@ -36,6 +38,9 @@
 #                   be a bypass actor on target repos' branch protection rulesets
 #                   so that direct pushes to the default branch are allowed.
 #                   Pull requests: Write is needed for the branch-rule fallback.
+#   STATUS_TOKEN  - Workflows job GITHUB_TOKEN (Statuses: Write, Actions: Read).
+#   WORKFLOWS_SHA - Workflows commit to read and write canary statuses on.
+#   WORKFLOWS_RUN_ID - current run ID, excluded from the previous-run lookup.
 #   REPOS_FILE    - path to a JSON file containing the repos array
 #                   (written by the "Get all Cratis repositories" step)
 #   REPOS_IGNORE  - JSON array of repo names to skip (e.g. '["Workflows"]')
@@ -113,8 +118,7 @@ stagger_pending=false
 # These update_repo failures stop the rollout rather than skipping one repository.
 ACTIONS_UNREADABLE=76
 PUSH_UNVERIFIED=77
-
-failures_file=$(mktemp)
+CANARY_STATUS_UNWRITABLE=78
 
 # ================================================================
 # Bootstrapped file definitions (base64-encoded)
@@ -455,13 +459,87 @@ open_bootstrap_pull_request() {
 # Rollout: canary first, then staggered commits (Cratis/Workflows#163)
 # ================================================================
 
-# The repositories in processing order: those named in CANARY_PREFERENCE (in that order) first, then the rest in
-# their listed order. The first repository that pushes a commit is the canary, so it is the first preferred
-# repository that needs a change, or else the first repository that needs one.
+canary_context=bootstrap-common-workflows/canary
+recorded_canary_repo=""
+recorded_canary_sha=""
+
+# Read the newest status for this context (the API orders statuses newest first).
+read_canary_status() {
+  local revision="$1" pages record
+  if ! pages=$(GH_TOKEN="$STATUS_TOKEN" gh api --paginate --slurp \
+    "repos/Cratis/Workflows/commits/$revision/statuses" 2>/dev/null); then
+    echo "::error::Could not read the Workflows canary status on $revision; stopping before any push" >&2
+    return 1
+  fi
+  if ! record=$(jq -ces --arg context "$canary_context" '
+    select(length == 1) | .[0]
+    | select(type == "array" and length > 0 and all(.[]; type == "array"))
+    | (first(.[][] | select(.context == $context)) // {})
+    | if . == {} then . else
+        .state as $state
+        | select(["pending", "failure", "error", "success"] | index($state) != null)
+        | .target_url | select(type == "string")
+        | capture("^https://github\\.com/Cratis/(?<repo>[A-Za-z0-9_.-]+)/commit/(?<sha>[0-9a-f]{40})\\z")
+        | . + {state: $state}
+      end' <<<"$pages" 2>/dev/null); then
+    echo "::error::Could not parse the Workflows canary status on $revision; stopping before any push" >&2
+    return 1
+  fi
+  printf '%s\n' "$record"
+}
+
+previous_rollout_revision() {
+  local runs revision
+  if ! runs=$(GH_TOKEN="$STATUS_TOKEN" gh api \
+    'repos/Cratis/Workflows/actions/workflows/bootstrap-common-workflows.yml/runs?branch=main&per_page=5' 2>/dev/null) ||
+    ! revision=$(jq -ers --arg run_id "$WORKFLOWS_RUN_ID" '
+      select(length == 1) | .[0].workflow_runs | select(type == "array")
+      | (first(.[] | select((.id | tostring) != $run_id)) // {head_sha: ""})
+      | .head_sha | select(type == "string" and (. == "" or test("^[0-9a-f]{40}\\z")))' <<<"$runs" 2>/dev/null); then
+    echo "::error::Could not read the previous Workflows bootstrap run with the job token (requires Actions: Read); stopping before any push" >&2
+    return 1
+  fi
+  printf '%s\n' "$revision"
+}
+
+load_canary_record() {
+  local current previous_revision record
+  if [ -z "${STATUS_TOKEN:-}" ] || ! [[ "${WORKFLOWS_SHA:-}" =~ ^[0-9a-f]{40}$ && "${WORKFLOWS_RUN_ID:-}" =~ ^[0-9]+$ ]]; then
+    echo "::error::STATUS_TOKEN, WORKFLOWS_SHA and WORKFLOWS_RUN_ID are required to track the canary"
+    return 1
+  fi
+  current=$(read_canary_status "$WORKFLOWS_SHA") || return 1
+  record="$current"
+  if [ "$current" = '{}' ] || [ "$(jq -r '.state' <<<"$current")" = success ]; then
+    previous_revision=$(previous_rollout_revision) || return 1
+    if [ -n "$previous_revision" ] && [ "$previous_revision" != "$WORKFLOWS_SHA" ]; then
+      record=$(read_canary_status "$previous_revision") || return 1
+    fi
+    # A verdict on this revision (including a reviewed override) supersedes the previous revision.
+    [ "$current" = '{}' ] || record="$current"
+  fi
+  if [ "$record" != '{}' ] && [ "$(jq -r '.state' <<<"$record")" != success ]; then
+    recorded_canary_repo=$(jq -r '.repo' <<<"$record")
+    recorded_canary_sha=$(jq -r '.sha' <<<"$record")
+  fi
+}
+
+write_canary_status() {
+  local state="$1" repo="$2" sha="$3"
+  if ! GH_TOKEN="$STATUS_TOKEN" gh api -X POST "repos/Cratis/Workflows/statuses/$WORKFLOWS_SHA" \
+    -f context="$canary_context" -f state="$state" -f description="Canary Cratis/$repo" \
+    -f target_url="https://github.com/Cratis/$repo/commit/$sha" >/dev/null 2>&1; then
+    echo "::error::Could not write the $state Workflows canary status for Cratis/$repo@$sha; stopping the rollout"
+    return 1
+  fi
+}
+
+# Try an unresolved canary before any other push can replace its record. Otherwise use CANARY_PREFERENCE,
+# followed by the remaining repositories in their listed order.
 rollout_order() {
-  echo "$repos" | jq -r --arg preference "$canary_preference" '
+  echo "$repos" | jq -r --arg recorded "$recorded_canary_repo" --arg preference "$canary_preference" '
     . as $all
-    | reduce ($preference | splits("[\\s,]+") | select(length > 0)) as $name ([];
+    | reduce (($recorded, ($preference | splits("[\\s,]+"))) | select(length > 0)) as $name ([];
         if ($all | index($name)) != null and index($name) == null then . + [$name] else . end)
     | . as $first
     | ($first + ($all | map(select(. as $name | $first | index($name) == null))))[]'
@@ -543,6 +621,33 @@ wait_for_canary() {
   done
 }
 
+check_canary() {
+  local repo="$1" sha="$2" earlier="${3:-false}" state=success
+  if ! wait_for_canary "$repo" "$sha"; then
+    state=failure
+    if [ "$earlier" = true ]; then
+      echo "::error::Canary Cratis/$repo@$sha from an earlier run did not pass. Rerun or fix its failed runs, or post a success status for context $canary_context on $WORKFLOWS_SHA as a reviewed override, then rerun."
+    fi
+  fi
+  write_canary_status "$state" "$repo" "$sha" && [ "$state" = success ]
+}
+
+recheck_recorded_canary() {
+  local repo="$recorded_canary_repo" sha="$recorded_canary_sha" branch_path="$1" response comparison error_file
+  error_file=$(mktemp) || return 1
+  if response=$(gh api "repos/Cratis/$repo/compare/$sha...$branch_path" 2>"$error_file"); then
+    comparison=$(jq -r '.status' <<<"$response" 2>/dev/null) || comparison=""
+  elif grep -Eq '\(HTTP 404\)$|^gh: HTTP 404$' "$error_file"; then
+    comparison=missing
+  fi
+  rm -f "$error_file"
+  case "${comparison:-}" in
+    identical|ahead) check_canary "$repo" "$sha" true ;;
+    behind|diverged|missing) echo "  Recorded canary Cratis/$repo@$sha is not on the default branch; proceeding" ;;
+    *) echo "::error::Could not verify whether recorded canary Cratis/$repo@$sha landed on the default branch"; return 1 ;;
+  esac
+}
+
 # ================================================================
 # Pre-flight: verify PAT has write permission on target repositories
 # ================================================================
@@ -567,6 +672,7 @@ fi
 update_repo() {
   local repo="$1" attempt="$2"
   pushed_sha=""
+  up_to_date_branch=""
   # Skip repos in the ignore list
   if echo "$repos_ignore" | jq -e --arg r "$repo" 'index($r) != null' >/dev/null 2>&1; then
     echo "Skipping $repo (in ignore list)"
@@ -755,6 +861,7 @@ update_repo() {
 
   if [ "$has_changes" != "true" ]; then
     echo "  ℹ No changes needed for $repo"
+    up_to_date_branch="$default_branch_path"
     return 0
   fi
 
@@ -829,8 +936,11 @@ update_repo() {
   rm -f "$commit_error"
 
   # ----------------------------------------------------------------
-  # 7. Push commit directly to the default branch
+  # 7. Record the canary before pushing directly to the default branch.
   # ----------------------------------------------------------------
+  if [ "$pushes_done" -eq 0 ] && ! write_canary_status pending "$repo" "$new_commit_sha"; then
+    return "$CANARY_STATUS_UNWRITABLE"
+  fi
   push_error=$(mktemp)
   if push_result=$(gh api -X PATCH "repos/Cratis/$repo/git/refs/heads/$default_branch_path" \
     -f sha="$new_commit_sha" -F force=false 2>"$push_error"); then
@@ -870,6 +980,8 @@ update_repo() {
   echo "  ✓ Pushed to $default_branch in $repo: $commit_message"
 }
 
+load_canary_record || exit 1
+failures_file=$(mktemp)
 # The loop runs in this shell (not a pipeline subshell) so the push count and the canary outcome survive it.
 rollout=$(rollout_order)
 mapfile -t ordered_repos <<<"$rollout"
@@ -896,11 +1008,23 @@ for repo in "${ordered_repos[@]}"; do
     push_unverified="$repo"
     break
   fi
+  if [ "$result" -eq "$CANARY_STATUS_UNWRITABLE" ]; then
+    rm -f "$failures_file"
+    exit 1
+  fi
   if [ "$result" -ne 0 ]; then echo "$repo" >> "$failures_file"; continue; fi
-  [ -n "$pushed_sha" ] || continue
+  if [ -z "$pushed_sha" ]; then
+    if [ "$pushes_done" -eq 0 ] && [ "$repo" = "$recorded_canary_repo" ] && [ -n "$up_to_date_branch" ] &&
+      ! recheck_recorded_canary "$up_to_date_branch"; then
+      echo "$repo" >> "$failures_file"
+      canary_failed="$repo"
+      break
+    fi
+    continue
+  fi
   pushes_done=$((pushes_done + 1))
   stagger_pending=true
-  if [ "$pushes_done" -eq 1 ] && ! wait_for_canary "$repo" "$pushed_sha"; then
+  if [ "$pushes_done" -eq 1 ] && ! check_canary "$repo" "$pushed_sha"; then
     echo "$repo" >> "$failures_file"
     canary_failed="$repo"
     break

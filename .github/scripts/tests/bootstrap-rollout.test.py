@@ -13,6 +13,9 @@ ROOT = Path(__file__).resolve().parents[3]
 SCRIPT = ROOT / '.github/scripts/bootstrap-common-workflows.sh'
 SKIP_TOKENS = ('[skip ci]', '[ci skip]', '[no ci]', '[skip actions]', '[actions skip]')
 POLL, STAGGER, SETTLE, TIMEOUT = 3, 7, 9, 30
+REVISION, PREVIOUS_REVISION, RUN_ID = 'c'*40, 'd'*40, '123'
+CONTEXT = 'bootstrap-common-workflows/canary'
+PREVIOUS_RUNS = 'repos/Cratis/Workflows/actions/workflows/bootstrap-common-workflows.yml/runs?branch=main&per_page=5'
 
 # Per-repository blob/tree/commit/ref state, plus a scripted sequence of workflow-run listings per repository.
 FAKE = r'''#!/usr/bin/env python3
@@ -41,8 +44,40 @@ def pull(number, branch, base, sha):
 
 def oid(x):
     return hashlib.sha1(json.dumps([name, x],sort_keys=True).encode()).hexdigest()
+
+def ancestors(sha):
+    seen, parents = set(), [sha]
+    while parents:
+        tip = parents.pop()
+        if tip not in seen:
+            seen.add(tip)
+            parents.extend(r['commits'][tip].get('parents', []))
+    return seen
+
+assert os.environ['GH_TOKEN'] == ('job-token-fixture' if name == 'Workflows' else 'pat-fixture')
 if f'{method} {endpoint}' in s.get('api_errors', {}):
     error = s['api_errors'][f'{method} {endpoint}']
+elif name == 'Workflows' and method == 'POST' and '/statuses/' in endpoint:
+    assert fields['context'] == 'bootstrap-common-workflows/canary'
+    canary, sha = fields['target_url'].removeprefix('https://github.com/Cratis/').split('/commit/')
+    assert fields['description'] == 'Canary Cratis/' + canary
+    assert sha in s['repos'][canary]['commits']
+    r['statuses'].setdefault(endpoint.split('/')[-1], []).insert(0, fields)
+    result = fields
+elif name == 'Workflows' and method == 'GET' and endpoint.endswith('/statuses'):
+    assert '--paginate' in a and '--slurp' in a
+    result = [r['statuses'].get(endpoint.split('/')[-2], [])]
+elif name == 'Workflows' and method == 'GET' and '/actions/workflows/' in endpoint:
+    result = {'workflow_runs': r['previous_runs']}
+elif method == 'GET' and '/compare/' in endpoint:
+    sha, branch = endpoint.split('/compare/')[1].split('...')
+    assert unquote(branch) == r.get('branch', 'main')
+    head = r['head']
+    if sha not in r['commits']: error = 'Not Found (HTTP 404)'
+    elif sha == head: result = {'status': 'identical'}
+    elif sha in ancestors(head): result = {'status': 'ahead'}
+    elif head in ancestors(sha): result = {'status': 'behind'}
+    else: result = {'status': 'diverged'}
 elif method == 'GET' and '/actions/runs?' in endpoint and 'head_sha=' not in endpoint:
     # The pre-flight read of a canary's Actions runs.
     if name in s.get('actions_unreadable', []): error = 'HTTP 403 Resource not accessible by personal access token'
@@ -172,6 +207,8 @@ class BootstrapRolloutTests(unittest.TestCase):
         environment = {k: v for k, v in os.environ.items() if not k.startswith(('CANARY_', 'STAGGER_'))}
         self.env = {**environment, 'PATH': str(self.directory) + os.pathsep + os.environ['PATH'],
                     'STUB_STATE': str(self.state_file), 'REPOS_FILE': str(self.directory / 'repos.json'),
+                    'GH_TOKEN': 'pat-fixture', 'STATUS_TOKEN': 'job-token-fixture',
+                    'WORKFLOWS_SHA': REVISION, 'WORKFLOWS_RUN_ID': RUN_ID,
                     'GITHUB_WORKSPACE': str(self.directory), 'REPOS_IGNORE': '[]', 'TMPDIR': str(self.directory),
                     'SLEEP_CMD': str(self.directory / 'sleeper'), 'CANARY_POLL_SECONDS': str(POLL),
                     'STAGGER_SECONDS': str(STAGGER), 'CANARY_SETTLE_SECONDS': str(SETTLE),
@@ -180,6 +217,7 @@ class BootstrapRolloutTests(unittest.TestCase):
     def initialize(self, names, runs=None, up_to_date=(), actions_unreadable=()):
         repos = {name: {'head': 'a'*40, 'commits': {'a'*40: {'tree': {'sha': 'b'*40}, 'message': 'Initial'}},
                         'trees': {'b'*40: []}, 'blobs': {}} for name in names}
+        repos['Workflows'] = {'statuses': {}, 'previous_runs': []}
         self.state_file.write_text(json.dumps({'repos': repos, 'runs': {}, 'run_reads': {}, 'calls': [],
                                                'events': []}))
         if up_to_date:
@@ -187,6 +225,7 @@ class BootstrapRolloutTests(unittest.TestCase):
             self.run_bootstrap(list(up_to_date), CANARY_SETTLE_SECONDS='0')
             state = json.loads(self.state_file.read_text())
             state.update({'runs': {}, 'run_reads': {}, 'calls': [], 'events': []})
+            state['repos']['Workflows']['statuses'] = {}
             self.state_file.write_text(json.dumps(state))
         state = json.loads(self.state_file.read_text())
         state['runs'] = runs or {}
@@ -201,6 +240,26 @@ class BootstrapRolloutTests(unittest.TestCase):
         self.assertEqual(result.returncode, expected, output)
         self.state = json.loads(self.state_file.read_text())
         return output
+
+    def record_canary(self, revision, repo, verdict, *, sha=None, target_url=None):
+        state = json.loads(self.state_file.read_text())
+        sha = sha or state['repos'][repo]['head']
+        status = {'context': CONTEXT, 'state': verdict,
+                  'target_url': target_url if target_url is not None else f'https://github.com/Cratis/{repo}/commit/{sha}'}
+        state['repos']['Workflows']['statuses'].setdefault(revision, []).insert(0, status)
+        if revision != REVISION:
+            state['repos']['Workflows']['previous_runs'] = [{'id': int(RUN_ID), 'head_sha': REVISION},
+                                                           {'id': int(RUN_ID) - 1, 'head_sha': revision}]
+        self.state_file.write_text(json.dumps(state))
+        return sha
+
+    def statuses(self, revision=REVISION):
+        return self.state['repos']['Workflows']['statuses'].get(revision, [])
+
+    def fail_api(self, *requests):
+        state = json.loads(self.state_file.read_text())
+        state['api_errors'] = dict.fromkeys(requests, 'Unavailable (HTTP 503)')
+        self.state_file.write_text(json.dumps(state))
 
     def reject_push(self, error, message='', *, applied=False, **repo_state):
         state = json.loads(self.state_file.read_text())
@@ -262,6 +321,115 @@ class BootstrapRolloutTests(unittest.TestCase):
                 self.assertEqual(self.state['events'], ['push Fundamentals', f'sleep {POLL}'])
                 self.assertIn('Build: completed ' + conclusion, out)
                 self.assertIn('::error::Canary Cratis/Fundamentals did not pass', out)
+
+    def test_rerun_rechecks_the_red_canary_before_any_new_push(self):
+        names = ['Alpha', 'Fundamentals']
+        self.initialize(names, runs={'Fundamentals': [[run('completed', 'failure')]]})
+        self.run_bootstrap(names, expected=1)
+        sha = self.state['repos']['Fundamentals']['head']
+        self.assertEqual([status['state'] for status in self.statuses()], ['failure', 'pending'])
+        calls_before = len(self.state['calls'])
+        out = self.run_bootstrap(names, expected=1, CANARY_PREFERENCE='Alpha')
+        self.assertEqual(self.state['events'], ['push Fundamentals'])
+        self.assertEqual(self.state['run_reads'], {'Fundamentals': 2})
+        self.assertIn([f'repos/Cratis/Fundamentals/actions/runs?head_sha={sha}&per_page=100'],
+                      [call[2:] for call in self.state['calls'][calls_before:] if call[0] == 'Fundamentals'])
+        self.assertEqual(self.statuses()[0]['state'], 'failure')
+        self.assertIn(f'Cratis/Fundamentals@{sha}', out)
+        self.assertIn(CONTEXT, out)
+        self.assertIn(REVISION, out)
+
+    def test_pending_or_previously_failed_canary_now_green_allows_next_push(self):
+        for verdict in ('pending', 'failure'):
+            with self.subTest(verdict=verdict):
+                names = ['Fundamentals', 'Alpha']
+                self.initialize(names, up_to_date=['Fundamentals'], runs={
+                    'Fundamentals': [[run('completed', 'success')]]})
+                sha = self.record_canary(REVISION, 'Fundamentals', verdict)
+                self.run_bootstrap(names, CANARY_SETTLE_SECONDS='0')
+                self.assertEqual(self.state['run_reads'], {'Fundamentals': 2, 'Alpha': 1})
+                self.assertEqual([event for event in self.state['events'] if event.startswith('push')], ['push Alpha'])
+                self.assertEqual([(status['state'], status['target_url']) for status in self.statuses()[2:]], [
+                    ('success', f'https://github.com/Cratis/Fundamentals/commit/{sha}'),
+                    (verdict, f'https://github.com/Cratis/Fundamentals/commit/{sha}'),
+                ])
+
+    def test_reviewed_success_override_supersedes_earlier_red_statuses_without_waiting(self):
+        names = ['Fundamentals', 'Alpha']
+        self.initialize(names, up_to_date=['Fundamentals'], runs={'Fundamentals': [[run('completed', 'failure')]]})
+        self.record_canary(PREVIOUS_REVISION, 'Fundamentals', 'failure')
+        self.record_canary(REVISION, 'Fundamentals', 'failure')
+        self.record_canary(REVISION, 'Fundamentals', 'success')
+        self.run_bootstrap(names, CANARY_SETTLE_SECONDS='0')
+        self.assertEqual(self.state['run_reads'], {'Alpha': 1})
+        self.assertEqual(self.state['events'], ['push Alpha'])
+        self.assertTrue(any(PREVIOUS_RUNS in call for call in self.state['calls']))
+
+    def test_recorded_commit_not_on_default_branch_is_dropped(self):
+        names = ['Fundamentals', 'Alpha']
+        self.initialize(names, up_to_date=['Fundamentals'])
+        sha = self.record_canary(REVISION, 'Fundamentals', 'pending', sha='f'*40)
+        self.run_bootstrap(names, CANARY_SETTLE_SECONDS='0')
+        self.assertTrue(any(f'repos/Cratis/Fundamentals/compare/{sha}...main' in call for call in self.state['calls']))
+        self.assertEqual(self.state['run_reads'], {'Alpha': 1})
+        self.assertEqual(self.state['events'], ['push Alpha'])
+
+    def test_new_revision_checks_the_previous_runs_unresolved_canary(self):
+        names = ['Alpha', 'Fundamentals']
+        self.initialize(names, up_to_date=['Fundamentals'], runs={'Fundamentals': [[run('completed', 'failure')]]})
+        sha = self.record_canary(PREVIOUS_REVISION, 'Fundamentals', 'error')
+        self.run_bootstrap(names, expected=1)
+        self.assertEqual(self.state['events'], [])
+        self.assertEqual(self.state['run_reads'], {'Fundamentals': 1})
+        self.assertEqual(self.statuses()[0]['target_url'], f'https://github.com/Cratis/Fundamentals/commit/{sha}')
+        self.assertEqual(self.statuses()[0]['state'], 'failure')
+        self.assertEqual(self.statuses(PREVIOUS_REVISION)[0]['state'], 'error')
+
+    def test_new_revision_that_changes_the_canary_replaces_the_old_record(self):
+        names = ['Alpha', 'Fundamentals']
+        self.initialize(names)
+        old_sha = self.record_canary(PREVIOUS_REVISION, 'Fundamentals', 'failure')
+        self.run_bootstrap(names, CANARY_PREFERENCE='Alpha', CANARY_SETTLE_SECONDS='0')
+        fresh_sha = self.state['repos']['Fundamentals']['head']
+        self.assertNotEqual(old_sha, fresh_sha)
+        self.assertEqual(self.state['run_reads'], {'Fundamentals': 1})
+        self.assertEqual([e for e in self.state['events'] if e.startswith('push')], ['push Fundamentals', 'push Alpha'])
+        self.assertEqual(self.statuses()[0]['target_url'], f'https://github.com/Cratis/Fundamentals/commit/{fresh_sha}')
+        self.assertEqual([status['state'] for status in self.statuses()], ['success', 'pending'])
+        endpoints = [arg for call in self.state['calls'] for arg in call[2:] if arg.startswith('repos/')]
+        status_write = f'repos/Cratis/Workflows/statuses/{REVISION}'
+        self.assertLess(endpoints.index('repos/Cratis/Fundamentals/git/commits'), endpoints.index(status_write))
+        self.assertLess(endpoints.index(status_write), endpoints.index('repos/Cratis/Fundamentals/git/refs/heads/main'))
+
+    def test_failed_pending_write_stops_before_pat_updates_any_ref(self):
+        names = ['Fundamentals', 'Alpha']
+        self.initialize(names)
+        self.fail_api(f'POST repos/Cratis/Workflows/statuses/{REVISION}')
+        self.run_bootstrap(names, expected=1)
+        self.assertFalse(any('PATCH' in call for call in self.state['calls']))
+        self.assertEqual(self.state['events'], [])
+
+    def test_failed_status_or_previous_run_read_stops_before_any_push(self):
+        for request in (f'GET repos/Cratis/Workflows/commits/{REVISION}/statuses',
+                        f'GET repos/Cratis/Workflows/commits/{PREVIOUS_REVISION}/statuses', f'GET {PREVIOUS_RUNS}'):
+            with self.subTest(request=request):
+                names = ['Fundamentals', 'Alpha']
+                self.initialize(names)
+                self.record_canary(PREVIOUS_REVISION, 'Fundamentals', 'failure')
+                self.fail_api(request)
+                self.run_bootstrap(names, expected=1)
+                self.assertEqual(self.state['events'], [])
+                self.assertFalse(any('PATCH' in call for call in self.state['calls']))
+
+    def test_malformed_status_url_stops_before_any_push(self):
+        for url in (f'https://github.com/Other/Fundamentals/commit/{"a"*40}',
+                    f'https://github.com/Cratis/Fundamentals/commit/{"A"*40}',
+                    f'https://github.com/Cratis/Fundamentals/commit/{"a"*40}\n'):
+            with self.subTest(url=url):
+                self.initialize(['Fundamentals'])
+                self.record_canary(REVISION, 'Fundamentals', 'failure', target_url=url)
+                self.run_bootstrap(['Fundamentals'], expected=1)
+                self.assertFalse(any('PATCH' in call for call in self.state['calls']))
 
     def test_a_run_created_after_an_all_green_read_still_fails_the_rollout(self):
         self.initialize(['Alpha', 'Fundamentals'], runs={'Fundamentals': [
