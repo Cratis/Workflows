@@ -1,8 +1,4 @@
-# Template for publish workflow
-# 
-# The auto-approve-publish-deployments workflow will automatically watch for
-# this workflow completing and approve any pending npm/nuget deployments.
-# No additional configuration is needed in your publish.yml.
+# Template for the Publish workflow.
 
 name: Publish
 
