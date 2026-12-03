@@ -46,7 +46,6 @@ class BootstrapPackageUpdateSafetyTests(unittest.TestCase):
     def test_only_package_update_implementation_trigger_is_excluded(self):
         self.assertEqual(event_paths(BOOTSTRAP, "push"), [
             ".github/workflows/cleanup-pr-artifacts.yml",
-            ".github/workflows/auto-approve-publish-deployments.yml",
             ".github/scripts/bootstrap-common-workflows.sh",
         ])
         self.assertIn('    branches: ["main"]', event_block(BOOTSTRAP, "push"))

@@ -4,7 +4,6 @@ name: Bootstrap Common Workflows
 #
 #   • cleanup-pr-artifacts.yml            — deletes GitHub Packages published during a PR
 #   • update-packages.yml                 — weekly NuGet + NPM package updates
-#   • auto-approve-publish-deployments.yml — approves npm/nuget trusted publishing deployments
 #   • verify-no-work-records.yml           — fails PRs that track AI session work records
 #   • verify-release-notes.yml             — fails release-bound PRs whose description breaks the release-note contract
 #
@@ -31,7 +30,6 @@ on:
     branches: ["main"]
     paths:
       - ".github/workflows/cleanup-pr-artifacts.yml"
-      - ".github/workflows/auto-approve-publish-deployments.yml"
       - ".github/scripts/bootstrap-common-workflows.sh"
   workflow_dispatch:
 
