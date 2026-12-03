@@ -291,12 +291,24 @@ jobs:
               require(target_for(version, target["package_type"], target["package_name"], pr) == target,
                       "Version identity or tags changed")
 
-          def verify_closed(api, repository, pr):
-              pull = api.get(f"repos/{repository}/pulls/{pr}")
-              require(isinstance(pull, dict) and pull.get("number") == int(pr)
+          def read_pull(pr_api, repository, pr, tolerated=()):
+              # PR reads use their own token; errors never echo response bodies.
+              status, pull, _ = pr_api.request("GET", f"repos/{repository}/pulls/{pr}",
+                                               allowed=(200,) + tuple(tolerated))
+              return status, pull
+
+          def is_closed(pull, repository, pr):
+              return (isinstance(pull, dict) and pull.get("number") == int(pr)
                       and pull.get("state") == "closed" and isinstance(pull.get("base"), dict)
-                      and association({"repository": pull["base"].get("repo")}) == repository,
-                      "Manual apply requires the exact pull request to be closed")
+                      and association({"repository": pull["base"].get("repo")}) == repository)
+
+          def verify_closed(pr_api, repository, pr, deleted=None):
+              _, pull = read_pull(pr_api, repository, pr)
+              message = "Cleanup requires the exact pull request to be closed"
+              if deleted is not None:
+                  message += (f"; it was reopened or changed during cleanup. Already deleted "
+                              f"{len(deleted)} version(s): {', '.join(deleted) if deleted else 'none'}")
+              require(is_closed(pull, repository, pr), message)
 
           def main():
               token = os.environ.get("PACKAGE_CLEANUP_TOKEN", "").strip() or os.environ.get("GH_TOKEN", "").strip()
@@ -323,8 +335,28 @@ jobs:
                       require(isinstance(expected, dict) and isinstance(expected.get("targets"), list)
                               and expected["targets"], "An approved nonempty dry-run manifest is required")
               api = API(token)
+              pr_token = os.environ.get("GH_TOKEN", "").strip() or os.environ.get("PACKAGE_CLEANUP_TOKEN", "").strip()
+              pr_api = API(pr_token)
               if manual and not dry_run:
-                  verify_closed(api, repository, pr)
+                  verify_closed(pr_api, repository, pr)
+              if not manual:
+                  # A queued, delayed or rerun closed-event run must not clean up a reopened PR.
+                  status, pull = read_pull(pr_api, repository, pr, tolerated=(401, 403, 404))
+                  if status != 200:
+                      message = (f"Could not confirm PR #{pr} is closed (HTTP {status}); no versions deleted. "
+                                 "PAT_WORKFLOWS needs read access to pull requests.")
+                      if os.environ.get("GITHUB_STEP_SUMMARY"):
+                          with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as summary:
+                              summary.write(f"### PR package cleanup\n\n{message}\n")
+                      print(f"::warning::{message}")
+                      return
+                  if not is_closed(pull, repository, pr):
+                      message = f"PR #{pr} is open again; cleanup skipped. Its next closed event runs cleanup."
+                      if os.environ.get("GITHUB_STEP_SUMMARY"):
+                          with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as summary:
+                              summary.write(f"### PR package cleanup\n\n{message}\n")
+                      print(f"::notice::{message}")
+                      return
               skipped = []
               try:
                   plan = inventory(api, repository, pr, skipped)
@@ -357,7 +389,7 @@ jobs:
                   require(json.dumps(expected, sort_keys=True) == json.dumps(plan, sort_keys=True),
                           "Approved manifest differs from current inventory; obtain a new dry-run approval")
               rendered = json.dumps(plan, indent=2, sort_keys=True)
-              require(token not in rendered, "Refusing to publish a plan containing credential material")
+              require(token not in rendered and pr_token not in rendered, "Refusing to publish a plan containing credential material")
               Path(os.environ["PLAN_PATH"]).write_text(rendered + "\n")
               print(rendered)
               if os.environ.get("GITHUB_STEP_SUMMARY"):
@@ -372,9 +404,9 @@ jobs:
               for target in plan["targets"]:
                   verify_target(api, target, repository, pr)
               deleted = 0
+              done = []
               for target in plan["targets"]:
-                  if manual:
-                      verify_closed(api, repository, pr)
+                  verify_closed(pr_api, repository, pr, done)
                   verify_target(api, target, repository, pr)
                   # A DELETE 404 is ambiguous: reconcile it exactly as a 204.
                   # Other failures stop immediately; no blind DELETE retry.
@@ -387,6 +419,7 @@ jobs:
                   require(all(version["id"] != target["version_id"] for version in remaining),
                           "Deletion readback still lists the version")
                   deleted += 1
+                  done.append(f"{target['package_type']} version ID {target['version_id']}")
                   print(f"Verified absent: {target['package_type']} version ID {target['version_id']}")
               print(f"Cleanup verified: {deleted} version(s) absent.")
               if os.environ.get("GITHUB_STEP_SUMMARY"):
