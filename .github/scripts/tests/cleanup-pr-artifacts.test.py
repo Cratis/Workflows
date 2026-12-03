@@ -56,6 +56,7 @@ class FakeAPI:
         self.keep_deleted = False
         self.closed = True
         self.expected_token = TOKEN
+        self.expected_pr_token = None
 
     @property
     def deletes(self):
@@ -63,7 +64,9 @@ class FakeAPI:
 
     def open(self, request, timeout):
         assert timeout == 60
-        assert request.get_header("Authorization") == "Bearer " + self.expected_token
+        is_pull = "/pulls/" in request.full_url
+        expected = (self.expected_pr_token or self.expected_token) if is_pull else self.expected_token
+        assert request.get_header("Authorization") == "Bearer " + expected
         assert request.full_url.startswith("https://api.github.com/")
         endpoint = request.full_url.removeprefix("https://api.github.com/")
         method = request.get_method()
@@ -174,7 +177,7 @@ class CleanupTests(unittest.TestCase):
         self.assertEqual(status, 0, output)
         self.assertEqual(plan["targets"], [])
         self.assertEqual(api.deletes, [])
-        self.assertEqual(len(api.calls), 2)
+        self.assertEqual(len(api.calls), 3)  # one PR read plus two inventory listings
 
     def test_numeric_ids_survive_and_delete_with_readback(self):
         status, plan, output, api = self.run_cleanup()
@@ -476,6 +479,7 @@ class CleanupTests(unittest.TestCase):
             with self.subTest(fallback_present=bool(fallback)):
                 api = FakeAPI()
                 api.expected_token = CLEANUP_TOKEN
+                api.expected_pr_token = fallback or CLEANUP_TOKEN
                 result = self.run_cleanup(api, PACKAGE_CLEANUP_TOKEN=CLEANUP_TOKEN, GH_TOKEN=fallback)
                 self.assertEqual(result[0], 0, result[2])
                 self.assertEqual(len(result[3].deletes), 1)
@@ -569,6 +573,112 @@ class CleanupTests(unittest.TestCase):
         api.hook = hook
         self.assert_failed_without_deletes(self.run_cleanup(api, manual=True, **self.approved()))
 
+    def pulls(self, api):
+        return [e for _, e in api.calls if "/pulls/42" in e]
+
+    def test_automatic_open_pr_skips_inventory_and_delete(self):
+        api = FakeAPI()
+        api.closed = False
+        status, plan, output, api = self.run_cleanup(api)
+        self.assertEqual(status, 0, output)
+        self.assertIsNone(plan)
+        self.assertEqual(len(api.calls), 1)
+        self.assertIn("::notice::PR #42 is open again; cleanup skipped", output)
+
+    def test_automatic_mismatched_pr_skips_cleanup(self):
+        for body in [{"number": 43, "state": "closed", "base": {"repo": {"full_name": REPOSITORY}}},
+                     {"number": 42, "state": "closed", "base": {"repo": {"full_name": "Cratis/Other"}}}]:
+            api = FakeAPI()
+            api.hook = lambda m, e, body=body: Response(body) if "/pulls/" in e else None
+            result = self.run_cleanup(api)
+            self.assertEqual(result[0], 0, result[2])
+            self.assertEqual(len(api.calls), 1)
+            self.assertIn("::notice::", result[2])
+
+    def test_automatic_unreadable_pr_warns_and_deletes_nothing(self):
+        for status in [401, 403, 404]:
+            api = FakeAPI()
+            api.hook = lambda m, e, status=status: (
+                Response(raw=b"secret body " + TOKEN.encode(), status=status) if "/pulls/" in e else None)
+            result = self.run_cleanup(api, expected_summary="Could not confirm PR #42 is closed")
+            self.assertEqual(result[0], 0, result[2])
+            self.assertEqual(result[3].deletes, [])
+            self.assertEqual(len(result[3].calls), 1)
+            self.assertIn("::warning::Could not confirm PR #42 is closed", result[2])
+
+    def test_automatic_pr_read_server_error_fails_without_deletes(self):
+        api = FakeAPI()
+        api.hook = lambda m, e: Response(status=500) if "/pulls/" in e else None
+        self.assert_failed_without_deletes(self.run_cleanup(api))
+
+    def test_automatic_closed_reads_pr_before_inventory_and_each_delete(self):
+        api = FakeAPI()
+        api.versions[("nuget", "Cratis.Test")] += [version(124)]
+        status, _, output, api = self.run_cleanup(api)
+        self.assertEqual(status, 0, output)
+        self.assertEqual(len(api.deletes), 2)
+        self.assertEqual(len(self.pulls(api)), 3)
+        self.assertTrue(api.calls[0][1].endswith("/pulls/42"))
+        for index, (method, _) in enumerate(api.calls):
+            if method == "DELETE":
+                before = [e for _, e in api.calls[:index] if "/pulls/42" in e]
+                self.assertGreaterEqual(len(before), 2)
+
+    def test_automatic_pr_reopened_between_deletions_stops_red(self):
+        api = FakeAPI()
+        api.versions[("nuget", "Cratis.Test")] += [version(124), version(125)]
+        def hook(method, endpoint):
+            if method == "DELETE" and endpoint.endswith("/123"):
+                api.closed = False
+        api.hook = hook
+        status, _, output, api = self.run_cleanup(api)
+        self.assertEqual(status, 1, output)
+        self.assertEqual(len(api.deletes), 1)
+        self.assertIn("nuget version ID 123", output)
+        self.assertIn("Already deleted 1 version(s)", output)
+
+    def test_pr_read_uses_pat_workflows_even_with_dedicated_token_and_falls_back(self):
+        api = FakeAPI()
+        api.expected_token = CLEANUP_TOKEN
+        api.expected_pr_token = TOKEN
+        result = self.run_cleanup(api, PACKAGE_CLEANUP_TOKEN=CLEANUP_TOKEN)
+        self.assertEqual(result[0], 0, result[2])
+        self.assertGreaterEqual(len(self.pulls(result[3])), 2)
+        api = FakeAPI()
+        api.expected_token = CLEANUP_TOKEN
+        api.expected_pr_token = CLEANUP_TOKEN
+        result = self.run_cleanup(api, GH_TOKEN="", PACKAGE_CLEANUP_TOKEN=CLEANUP_TOKEN)
+        self.assertEqual(result[0], 0, result[2])
+
+    def test_automatic_pr_reopened_during_verify_target_is_not_deleted(self):
+        for versions in [[version(123)], [version(123), version(124)]]:
+            api = FakeAPI()
+            api.versions[("nuget", "Cratis.Test")] = versions
+            reads = []
+            def hook(method, endpoint):
+                if method == "GET" and endpoint.endswith("/versions/123"):
+                    reads.append(endpoint)
+                    if len(reads) == 2:  # the per-target verify inside the delete loop
+                        api.closed = False
+            api.hook = hook
+            status, _, output, api = self.run_cleanup(api)
+            self.assertEqual(status, 1, output)
+            self.assertEqual(api.deletes, [])
+            self.assertNotIn("Cleanup verified:", output)
+
+    def test_neither_token_appears_in_plan_or_output_for_automatic_apply(self):
+        pat = "ghp_" + "A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6Q7r8"
+        classic = "ghp_" + "Z9y8X7w6V5u4T3s2R1q0P9o8N7m6L5k4J3i2"
+        api = FakeAPI()
+        api.expected_token = classic
+        api.expected_pr_token = pat
+        status, plan, output, _ = self.run_cleanup(
+            api, GH_TOKEN=pat, PACKAGE_CLEANUP_TOKEN=classic)
+        self.assertEqual(status, 0, output)
+        for secret in [pat, classic]:
+            self.assertNotIn(secret, json.dumps(plan))
+            self.assertNotIn(secret, output)
+
     def test_container_retagged_after_inventory_fails(self):
         api = FakeAPI()
         api.packages["container"] = [package("container", "image")]
@@ -603,7 +713,10 @@ class CleanupTests(unittest.TestCase):
             api.hook = fail
             result = self.run_cleanup(api)
             if status in (401, 403):
-                self.assert_neutral_without_deletes(result)
+                # The PR read is the first call and cannot be confirmed: warn, delete nothing.
+                self.assertEqual(result[0], 0, result[2])
+                self.assertEqual(result[3].deletes, [])
+                self.assertIn("::warning::Could not confirm PR #42 is closed", result[2])
             else:
                 self.assert_failed_without_deletes(result)
 
