@@ -64,7 +64,7 @@ class BootstrapPackageUpdateSafetyTests(unittest.TestCase):
             "KeldaKraft", "studio-cluster-verification",
             "Ante", "Chronicle.Elixir", "Components", "Orleans", "AI.Distribution",
             "Arc.TypeScript", "Chronicle.Python", "Eventmodelers-Build-Kit-Java", "Eventmodelers-Build-Kit-Kotlin",
-            "Chronicle.Go", "Arc.Go", "Fundamentals.Go",
+            "Chronicle.Go", "Arc.Go", "Fundamentals.Go", "docs.cratis.direct",
         ])
         self.assertIn("# Stage - owns its reviewed package-update/kernel guard workflow and pin;", BOOTSTRAP)
         self.assertIn("#   bootstrap must not overwrite it", BOOTSTRAP)
