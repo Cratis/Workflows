@@ -634,26 +634,10 @@ relevant pull requests and main pushes; it never invokes live cleanup.
 
 ---
 
-## Auto-approving publish deployments
-
-For repositories using trusted publishing with npm and NuGet environments, the `auto-approve-publish-deployments` workflow automatically approves pending `npm` and `nuget` environment deployments when a publish workflow completes.
-
-This workflow is distributed to all Cratis repositories via the common bootstrap process. It runs automatically whenever the `Publish` workflow finishes — no additional configuration is needed.
-
-### How it works
-
-1. When a `Publish` workflow completes (whether successful or not)
-2. The `Auto-Approve Publish Deployments` workflow is triggered
-3. It waits up to 30 minutes for pending npm/nuget deployments to appear
-4. Any pending deployments to `npm` or `nuget` environments are automatically approved
-5. Publishing proceeds without manual intervention
-
-### Distributed via bootstrap
-
-This workflow is included in the common workflow bootstrap process and is automatically propagated to all Cratis repositories alongside other default workflows.
+## Publish workflow template
 
 > [!NOTE]
-> See [publish.template.yml](/.github/templates/publish.template.yml) for an example of a publish workflow that this auto-approve workflow will watch. Copy it to `.github/workflows/publish.yml` in the consuming repository and replace the placeholder package-publishing steps. It lives outside `.github/workflows` here because it is an incomplete example, not an executable workflow.
+> See [publish.template.yml](/.github/templates/publish.template.yml) for an example publish workflow. Copy it to `.github/workflows/publish.yml` in the consuming repository and replace the placeholder package-publishing steps. It lives outside `.github/workflows` here because it is an incomplete example, not an executable workflow.
 >
 > The template never cancels or drops a release. `cratis/release-action` releases one merged pull request per run, and GitHub's default concurrency keeps a single pending run per group and cancels any older pending one, so merges in quick succession would lose releases. Its concurrency group therefore uses `queue: max`, which keeps up to 100 pending runs and starts them in order, and leaves `cancel-in-progress` out (GitHub rejects it together with `queue: max`). A pull request closed without merging gets a group of its own, so it never takes a place in front of a real release. Keep this block when customizing the copy; [`verify-release-concurrency.yml`](#verify-release-concurrencyyml) checks it across the organization.
 
@@ -1124,11 +1108,10 @@ The path filter is intentional: this workflow is **not a required check**.
 | Not smokeable | `verify-ai-corpus-impact.yml` | Reads live PR state with pull-requests: read; offline spec instead |
 | Not smokeable | `verify-pull-request-policy.yml`, `verify-release-notes.yml`, `verify-release-intent.yml` | Holds Workflows PRs to consumer release policy; decide separately |
 
-`auto-approve-publish-deployments.yml` uses `workflow_run`, not `workflow_call`,
-so it is outside the reusable coverage ratchet. Action changes trigger this
-workflow, but these smoke calls do not execute composite actions. The offline test
-requires every reusable workflow to be called here or have an explicit reason
-in `NOT_SMOKEABLE`; adding a reusable without either fails the test.
+Action changes trigger this workflow, but these smoke calls do not execute
+composite actions. The offline test requires every reusable workflow to be called
+here or have an explicit reason in `NOT_SMOKEABLE`; adding a reusable without
+either fails the test.
 
 ### Linting locally and in consumers
 

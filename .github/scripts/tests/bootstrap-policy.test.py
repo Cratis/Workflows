@@ -5,6 +5,7 @@ import base64
 import hashlib
 import json
 import os
+from functools import cache
 from pathlib import Path
 import re
 import shutil
@@ -13,8 +14,10 @@ import tempfile
 import unittest
 
 ROOT = Path(__file__).resolve().parents[3]
-SOURCE = (ROOT / '.github/scripts/bootstrap-common-workflows.sh').read_text()
+BOOTSTRAP_SCRIPT = '.github/scripts/bootstrap-common-workflows.sh'
+SOURCE = (ROOT / BOOTSTRAP_SCRIPT).read_text()
 POLICY = '.github/workflows/verify-pull-request-policy.yml'
+RETIRED_APPROVER = '.github/workflows/auto-approve-publish-deployments.yml'
 LEGACY = ['.github/workflows/' + name + '.yml' for name in
           ['verify-release-notes', 'verify-semver-label', 'verify-no-work-records']]
 PAYLOADS = dict(re.findall(r'BOOTSTRAPPED_FILES\["([^"]+)"\]="([^"]+)"', SOURCE))
@@ -30,6 +33,15 @@ def blob(data):
     if isinstance(data, str):
         data = data.encode()
     return hashlib.sha1(b'blob ' + str(len(data)).encode() + b'\0' + data).hexdigest()
+
+
+@cache
+def historical_bootstrap_payloads():
+    history = subprocess.check_output(['git', 'log', '-p', 'HEAD', '--', BOOTSTRAP_SCRIPT], cwd=ROOT, text=True)
+    payloads = {}
+    for path, value in re.findall(r'^[ +\-]?BOOTSTRAPPED_FILES\["([^"]+)"\]="([^"]+)"', history, re.M):
+        payloads.setdefault(path, set()).add(base64.b64decode(value))
+    return payloads
 
 
 # State-file fake implements GitHub's blob/tree/commit/ref operations, without network.
@@ -236,6 +248,17 @@ class BootstrapPolicyTests(unittest.TestCase):
         out = self.run_bootstrap()
         self.assertEqual(self.files()[LEGACY[0]], files[LEGACY[0]])
         self.assertIn('Keeping customized ' + LEGACY[0], out)
+
+    def test_retired_approver_is_removed_only_for_known_copies(self):
+        stock = sorted(historical_bootstrap_payloads()[RETIRED_APPROVER])
+        customized = stock[0].decode() + '\n# Repository customization\n'
+        cases = [(blob(payload), payload.decode(), None) for payload in stock]
+        cases.extend([('customized', customized, customized), ('absent', None, None)])
+        for case, installed, expected in cases:
+            with self.subTest(case=case):
+                self.initialize({RETIRED_APPROVER: installed} if installed is not None else {})
+                self.run_bootstrap()
+                self.assertEqual(self.files().get(RETIRED_APPROVER), expected)
 
     def test_failed_replacement_creates_no_tree_commit_or_ref_update(self):
         self.initialize(fail_policy=True)
@@ -451,12 +474,13 @@ jobs:
             self.assertIn(path, self.files())
 
     def test_known_hash_table_covers_every_historical_payload_per_path(self):
-        history = subprocess.check_output(['git', 'log', '-p', 'HEAD', '--', '.github/scripts/bootstrap-common-workflows.sh'], cwd=ROOT, text=True)
-        for path in LEGACY:
-            values = re.findall(r'^[ +\-]?BOOTSTRAPPED_FILES\["' + re.escape(path) + r'"\]="([^"]+)"', history, re.M)
-            self.assertTrue(values, path)
-            recorded = re.search(r'LEGACY_WRAPPER_HASHES\["' + re.escape(path) + r'"\]="([^"]+)"', SOURCE)[1].split()
-            self.assertEqual(set(recorded), {blob(base64.b64decode(v)) for v in values})
+        historical = historical_bootstrap_payloads()
+        recorded = dict(re.findall(r'LEGACY_WRAPPER_HASHES\["([^"]+)"\]="([^"]+)"', SOURCE))
+        for path in [*LEGACY, RETIRED_APPROVER]:
+            with self.subTest(path=path):
+                self.assertIn(path, historical)
+                self.assertIn(path, recorded)
+                self.assertEqual(set(recorded[path].split()), {blob(payload) for payload in historical[path]})
 
 
 if __name__ == '__main__':

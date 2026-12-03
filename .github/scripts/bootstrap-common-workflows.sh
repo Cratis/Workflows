@@ -5,7 +5,6 @@
 # Currently bootstraps:
 #   - cleanup-pr-artifacts.yml             — cleans up PR-published GitHub Packages
 #   - update-packages.yml                  — weekly package updates (NuGet + NPM)
-#   - auto-approve-publish-deployments.yml — auto-approves npm/nuget trusted publishing deployments
 #   - verify-pull-request-policy.yml      — notes, drift, release intent and work records in one job;
 #                                           replaces only known bootstrapped legacy wrappers atomically
 #
@@ -157,25 +156,6 @@ BOOTSTRAPPED_FILES[".github/workflows/cleanup-pr-artifacts.yml"]="bmFtZTogQ2xlYW
 #         PAT_WORKFLOWS: ${{ secrets.PAT_WORKFLOWS }}
 BOOTSTRAPPED_FILES[".github/workflows/update-packages.yml"]="bmFtZTogVXBkYXRlIFBhY2thZ2VzCgpvbjoKICBzY2hlZHVsZToKICAgIC0gY3JvbjogJ19fUEFDS0FHRV9VUERBVEVfQ1JPTl9fJwogIHdvcmtmbG93X2Rpc3BhdGNoOgoKam9iczoKICB1cGRhdGU6CiAgICB1c2VzOiBDcmF0aXMvV29ya2Zsb3dzLy5naXRodWIvd29ya2Zsb3dzL3VwZGF0ZS1wYWNrYWdlcy55bWxAbWFpbgogICAgc2VjcmV0czoKICAgICAgUEFUX1dPUktGTE9XUzogJHt7IHNlY3JldHMuUEFUX1dPUktGTE9XUyB9fQo="
 
-# auto-approve-publish-deployments.yml — approves pending npm/nuget deployments
-# for Publish workflow runs (trusted publishing environments).
-# Decodes to:
-#   name: Auto-Approve Publish Deployments
-#   on:
-#     workflow_run:
-#       workflows: ["Publish"]
-#       types: [requested]
-#   permissions:
-#     actions: read
-#     deployments: write
-#   jobs:
-#     approve:
-#       uses: Cratis/Workflows/.github/workflows/auto-approve-publish-deployments.yml@main
-#       with:
-#         workflow_run_id: ${{ github.event.workflow_run.id }}
-#       secrets: inherit
-BOOTSTRAPPED_FILES[".github/workflows/auto-approve-publish-deployments.yml"]="bmFtZTogQXV0by1BcHByb3ZlIFB1Ymxpc2ggRGVwbG95bWVudHMKIyBSZXVzYWJsZSB3b3JrZmxvdyB0aGF0IGFwcHJvdmVzIHBlbmRpbmcgZW52aXJvbm1lbnQgZGVwbG95bWVudHMgKG5wbS9udWdldCkKIyBmb3IgYSB3b3JrZmxvdyBydW4sIGludGVuZGVkIGZvciB0cnVzdGVkIHB1Ymxpc2hpbmcgZmxvd3MuCgpvbjoKICB3b3JrZmxvd19jYWxsOgogICAgaW5wdXRzOgogICAgICB3b3JrZmxvd19ydW5faWQ6CiAgICAgICAgZGVzY3JpcHRpb246IFdvcmtmbG93IHJ1biBpZCB0byBhcHByb3ZlIHBlbmRpbmcgZGVwbG95bWVudHMgZm9yCiAgICAgICAgcmVxdWlyZWQ6IHRydWUKICAgICAgICB0eXBlOiBudW1iZXIKCnBlcm1pc3Npb25zOgogIGFjdGlvbnM6IHJlYWQKICBkZXBsb3ltZW50czogd3JpdGUKCmpvYnM6CiAgYXBwcm92ZToKICAgIHJ1bnMtb246IHVidW50dS1sYXRlc3QKICAgIHN0ZXBzOgogICAgICAtIG5hbWU6IEFwcHJvdmUgcGVuZGluZyBucG0vbnVnZXQgZGVwbG95bWVudHMKICAgICAgICBlbnY6CiAgICAgICAgICBHSF9UT0tFTjogJHt7IGdpdGh1Yi50b2tlbiB9fQogICAgICAgICAgV09SS0ZMT1dfUlVOX0lEOiAke3sgaW5wdXRzLndvcmtmbG93X3J1bl9pZCB9fQogICAgICAgIHJ1bjogfAogICAgICAgICAgc2V0IC1ldW8gcGlwZWZhaWwKCiAgICAgICAgICBtYXhfYXR0ZW1wdHM9MTgwCiAgICAgICAgICBzbGVlcF9zZWNvbmRzPTEwCgogICAgICAgICAgZm9yICgoYXR0ZW1wdD0xOyBhdHRlbXB0PD1tYXhfYXR0ZW1wdHM7IGF0dGVtcHQrKykpOyBkbwogICAgICAgICAgICBtYXBmaWxlIC10IGVudl9pZHMgPCA8KAogICAgICAgICAgICAgIGdoIGFwaSAicmVwb3MvJHt7IGdpdGh1Yi5yZXBvc2l0b3J5IH19L2FjdGlvbnMvcnVucy8ke1dPUktGTE9XX1JVTl9JRH0vcGVuZGluZ19kZXBsb3ltZW50cyIgXAogICAgICAgICAgICAgICAgLS1qcSAnLltdIHwgc2VsZWN0KC5lbnZpcm9ubWVudC5uYW1lID09ICJucG0iIG9yIC5lbnZpcm9ubWVudC5uYW1lID09ICJudWdldCIpIHwgLmVudmlyb25tZW50LmlkJyB8CiAgICAgICAgICAgICAgICBzb3J0IC11CiAgICAgICAgICAgICkKCiAgICAgICAgICAgIGlmIFsgIiR7I2Vudl9pZHNbQF19IiAtZ3QgMCBdOyB0aGVuCiAgICAgICAgICAgICAgYXJncz0oKQogICAgICAgICAgICAgIGZvciBlbnZfaWQgaW4gIiR7ZW52X2lkc1tAXX0iOyBkbwogICAgICAgICAgICAgICAgYXJncys9KC1GICJlbnZpcm9ubWVudF9pZHNbXT0ke2Vudl9pZH0iKQogICAgICAgICAgICAgIGRvbmUKCiAgICAgICAgICAgICAgZ2ggYXBpIC1YIFBPU1QgInJlcG9zLyR7eyBnaXRodWIucmVwb3NpdG9yeSB9fS9hY3Rpb25zL3J1bnMvJHtXT1JLRkxPV19SVU5fSUR9L3BlbmRpbmdfZGVwbG95bWVudHMiIFwKICAgICAgICAgICAgICAgICIke2FyZ3NbQF19IiBcCiAgICAgICAgICAgICAgICAtZiBzdGF0ZT1hcHByb3ZlZCBcCiAgICAgICAgICAgICAgICAtZiBjb21tZW50PSdBdXRvLWFwcHJvdmVkIGZvciB0cnVzdGVkIHB1Ymxpc2hpbmcnCgogICAgICAgICAgICAgIGVjaG8gIkFwcHJvdmVkIHBlbmRpbmcgZGVwbG95bWVudHMgZm9yIGVudmlyb25tZW50czogJHtlbnZfaWRzWypdfSIKICAgICAgICAgICAgICBleGl0IDAKICAgICAgICAgICAgZmkKCiAgICAgICAgICAgIHJ1bl9zdGF0dXM9JChnaCBhcGkgInJlcG9zLyR7eyBnaXRodWIucmVwb3NpdG9yeSB9fS9hY3Rpb25zL3J1bnMvJHtXT1JLRkxPV19SVU5fSUR9IiAtLWpxICcuc3RhdHVzJykKICAgICAgICAgICAgaWYgWyAiJHJ1bl9zdGF0dXMiID0gImNvbXBsZXRlZCIgXTsgdGhlbgogICAgICAgICAgICAgIGVjaG8gIk5vIHBlbmRpbmcgbnBtL251Z2V0IGRlcGxveW1lbnRzIGZvdW5kIGZvciBydW4gJHtXT1JLRkxPV19SVU5fSUR9IgogICAgICAgICAgICAgIGV4aXQgMAogICAgICAgICAgICBmaQoKICAgICAgICAgICAgZWNobyAiQXR0ZW1wdCAke2F0dGVtcHR9LyR7bWF4X2F0dGVtcHRzfTogbm8gcGVuZGluZyBucG0vbnVnZXQgZGVwbG95bWVudHMgeWV0IGZvciBydW4gJHtXT1JLRkxPV19SVU5fSUR9OyBydW4gc3RhdHVzIGlzICR7cnVuX3N0YXR1c30uIFdhaXRpbmcgJHtzbGVlcF9zZWNvbmRzfXMuLi4iCiAgICAgICAgICAgIHNsZWVwICIkc2xlZXBfc2Vjb25kcyIKICAgICAgICAgIGRvbmUKCiAgICAgICAgICBlY2hvICI6OmVycm9yOjpUaW1lZCBvdXQgd2FpdGluZyBmb3IgcGVuZGluZyBucG0vbnVnZXQgZGVwbG95bWVudHMgZm9yIHJ1biAke1dPUktGTE9XX1JVTl9JRH0iCiAgICAgICAgICBleGl0IDEK"
-
 # verify-no-work-records.yml — fails PRs that track AI session work records
 # (plans, handovers, prompts); such files are local-only in .ai-work/
 #
@@ -260,6 +240,7 @@ declare -A LEGACY_WRAPPER_HASHES
 LEGACY_WRAPPER_HASHES[".github/workflows/verify-no-work-records.yml"]="7c8cd3960a171a8a5d230cc307a5d51bd267f9d7 fd2934b809b5a306f1fecb37cb47c37768534cdc"
 LEGACY_WRAPPER_HASHES[".github/workflows/verify-release-notes.yml"]="3af453d97af21253079bc6f2ad244166584c7630 e68b9b6f9a60f2d2f2b3e8f144e3fdce4048d40f"
 LEGACY_WRAPPER_HASHES[".github/workflows/verify-semver-label.yml"]="5c60360adffde449eba3dcee57e49d1aea6573c6"
+LEGACY_WRAPPER_HASHES[".github/workflows/auto-approve-publish-deployments.yml"]="921dfb355e2b4edeb252bb01ea868971061d39fa d689377c9cd32e6b03efbe5077b8ef219f0b7301"
 for legacy_path in "${!LEGACY_WRAPPER_HASHES[@]}"; do
   unset 'BOOTSTRAPPED_FILES['"$legacy_path"']'
 done

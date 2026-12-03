@@ -16,8 +16,7 @@ The publish example lives at `.github/templates/publish.template.yml`, outside t
 executable workflow directory. Neither bootstrap nor PR-template propagation
 consumes it; repositories copy and customize it manually.
 
-Key workflows: `cleanup-pr-artifacts`,
-`auto-approve-publish-deployments`, `bootstrap-common-workflows` (installs the
+Key workflows: `cleanup-pr-artifacts`, `bootstrap-common-workflows` (installs
 common wrappers organization-wide), `propagate-pr-templates`, `verify-*` gates
 (including `verify-bootstrap-schedules.yml` for deterministic weekly package-update
 schedules, `verify-release-concurrency.yml`, which fails when any Cratis release
