@@ -55,12 +55,14 @@ def tree_id(entries):
 workflows = 'repos/Cratis/Workflows/'
 assert os.environ['GH_TOKEN'] == ('job-token-fixture' if endpoint.startswith(workflows) else 'pat-fixture')
 if method == 'POST' and endpoint.startswith(workflows + 'statuses/'):
-    s['statuses'].setdefault(endpoint.split('/')[-1], []).insert(0, fields)
-    result = fields
+    statuses = s['statuses'].setdefault(endpoint.split('/')[-1], [])
+    status_id = 1 + max((status['id'] for entries in s['statuses'].values() for status in entries), default=0)
+    statuses.insert(0, dict(fields, id=status_id, created_at='2026-01-01T00:00:00Z'))
+    result = statuses[0]
 elif method == 'GET' and endpoint.startswith(workflows + 'commits/') and endpoint.endswith('/statuses'):
     result = [s['statuses'].get(endpoint.split('/')[-2], [])]
 elif method == 'GET' and endpoint.startswith(workflows + 'actions/workflows/'):
-    result = {'workflow_runs': s['previous_runs']}
+    result = {'workflow_runs': s['recent_runs']}
 elif method == 'GET' and '/compare/' in endpoint:
     sha, branch = endpoint.split('/compare/')[1].split('...')
     assert branch == 'main'
@@ -194,7 +196,7 @@ class BootstrapPolicyTests(unittest.TestCase):
             entries.append({'path': path, 'sha': sha, 'mode': '100644', 'type': 'blob'})
         state = {'blobs': blobs, 'head': 'a'*40, 'commits': {'a'*40: {'tree': {'sha': 'b'*40}}},
                  'trees': {'b'*40: entries}, 'calls': [], 'tree_writes': [], 'patches': 0,
-                 'statuses': {}, 'previous_runs': [], **options}
+                 'statuses': {}, 'recent_runs': [], **options}
         self.state_file.write_text(json.dumps(state))
 
     def run_bootstrap(self, expected=0):

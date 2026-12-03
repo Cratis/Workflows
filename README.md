@@ -1564,10 +1564,12 @@ A run does not start every push-triggered workflow in every repository at once
   **Actions: Read** permission.
 - **Canary record.** The job records `pending` before updating the canary's branch,
   then records `success` or `failure` under `bootstrap-common-workflows/canary`
-  on the Workflows revision. A rerun re-checks an unresolved canary before
-  pushing to other repositories, even if that repo is now up to date. A new
-  Workflows revision can pick up an unresolved record from the previous run.
-  If the canary repo needs a change, its new commit becomes the canary instead.
+  on the Workflows revision. The latest status by creation time across this
+  revision and the last 20 bootstrap runs on `main` governs the rollout. If it
+  is unresolved, the job re-checks that canary before pushing to other repos,
+  even if the recorded repo is now up to date. A verified push to that repo
+  replaces the canary; an error or a pull request instead of a push stops the
+  rollout. The rollout also stops if the recorded repo is absent or ignored.
   To resume a failed rollout, rerun or fix the canary's failed runs. As a reviewed
   override, a maintainer can post `success` to the same context on the Workflows
   revision being retried, keeping the recorded canary commit as the target URL.
