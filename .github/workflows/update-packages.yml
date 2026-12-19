@@ -1,8 +1,9 @@
 name: Update Packages
 # Reusable workflow that updates NuGet, NPM, Gradle (Kotlin/JVM), and/or Mix
 # (Elixir) packages in the calling repository, builds to verify nothing is
-# broken, and by default pushes directly to the default branch. Opt-in
-# pull-request publication validates one candidate without rebasing; see README.
+# broken, and by default opens a pull request for the validated candidate
+# without rebasing. publication-mode: direct opts out and pushes directly to the
+# default branch; see README.
 #
 # PAT_WORKFLOWS permissions:
 #   Classic PAT:       repo scope
@@ -91,11 +92,13 @@ on:
         default: ''
       publication-mode:
         description: >-
-          direct preserves legacy publication; pull-request publishes only the
-          exact validated candidate on a unique run-owned branch, without rebasing.
+          pull-request (default) publishes only the exact validated candidate on a
+          unique run-owned branch, without rebasing, and needs the automation App or
+          a PAT_WORKFLOWS PAT so PR checks run. direct is the explicit opt-out: it
+          preserves legacy publication and pushes straight to the default branch.
         type: string
         required: false
-        default: direct
+        default: pull-request
       pull-request-label:
         description: >-
           Optional single existing label for pull-request mode. No release intent
@@ -2055,11 +2058,17 @@ jobs:
           PUBLICATION_MODE: ${{ inputs.publication-mode }}
           APP_ID: ${{ vars.CRATIS_AUTOMATION_APP_ID }}
           HAS_APP_PRIVATE_KEY: ${{ secrets.AUTOMATION_APP_PRIVATE_KEY != '' }}
+          # Callers commonly pass `PAT_WORKFLOWS || github.token`; the built-in token is not a PAT.
+          HAS_PAT: ${{ secrets.PAT_WORKFLOWS != '' && secrets.PAT_WORKFLOWS != github.token }}
         run: |
           set -euo pipefail
           if { [ -n "$APP_ID" ] && [ "$HAS_APP_PRIVATE_KEY" != true ]; } ||
              { [ -z "$APP_ID" ] && [ "$HAS_APP_PRIVATE_KEY" = true ]; }; then
             echo "::error::Set both CRATIS_AUTOMATION_APP_ID and AUTOMATION_APP_PRIVATE_KEY, or neither."
+            exit 1
+          fi
+          if [ "$PUBLICATION_MODE" = pull-request ] && [ -z "$APP_ID" ] && [ "$HAS_PAT" != true ]; then
+            echo "::error::publication-mode pull-request needs the automation App (CRATIS_AUTOMATION_APP_ID and AUTOMATION_APP_PRIVATE_KEY) or a PAT_WORKFLOWS secret with pull requests read/write and contents write; checks on github.token pull requests do not run automatically. Set publication-mode: direct to opt out."
             exit 1
           fi
           use_app=false
