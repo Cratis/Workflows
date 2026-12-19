@@ -11,7 +11,8 @@
   "profiles": [
     "cratis/documentation",
     "cratis/engineering/core",
-    "cratis/engineering/csharp"
+    "cratis/engineering/csharp",
+    "cratis/direct"
   ],
   "languages": [
     "python",
