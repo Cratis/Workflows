@@ -2068,7 +2068,7 @@ jobs:
             exit 1
           fi
           if [ "$PUBLICATION_MODE" = pull-request ] && [ -z "$APP_ID" ] && [ "$HAS_PAT" != true ]; then
-            echo "::error::publication-mode pull-request needs the automation App (CRATIS_AUTOMATION_APP_ID and AUTOMATION_APP_PRIVATE_KEY) or a PAT_WORKFLOWS secret with pull requests read/write and contents write; github.token PRs trigger no checks. Set publication-mode: direct to opt out."
+            echo "::error::publication-mode pull-request needs the automation App (CRATIS_AUTOMATION_APP_ID and AUTOMATION_APP_PRIVATE_KEY) or a PAT_WORKFLOWS secret with pull requests read/write and contents write; checks on github.token pull requests do not run automatically. Set publication-mode: direct to opt out."
             exit 1
           fi
           use_app=false

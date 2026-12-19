@@ -297,7 +297,7 @@ protection blocks direct writes. Configuring the App does not grant that bypass.
 
 - In `pull-request` mode (the default) `publish` fails early unless the automation App
   is configured or `PAT_WORKFLOWS` holds a real PAT: a `PAT_WORKFLOWS || github.token`
-  fallback counts as no PAT, because PRs opened with `github.token` trigger no checks.
+  fallback counts as no PAT, because checks on PRs opened with `github.token` do not run automatically.
   The PAT or App needs **pull requests read/write** and **contents write**. Callers that
   deliberately accept direct pushes set `publication-mode: direct`.
 - A classic PAT needs `repo`; a fine-grained PAT needs repository **Contents: write**,
