@@ -188,6 +188,9 @@ def main(argv=None):
     except (CouldNotRun, OSError, UnicodeError) as error:
         print(f"could not run: {error}", file=sys.stderr)
         return 2
+    except Exception as error:  # noqa: BLE001 - any crash must not read as "violations found" in report mode
+        print(f"could not run: {type(error).__name__}", file=sys.stderr)
+        return 2
     for finding in findings:
         print(finding)
     print(f"Checked {checked} workflow(s); {exempt} reusable-only; {len(findings)} violation(s).")

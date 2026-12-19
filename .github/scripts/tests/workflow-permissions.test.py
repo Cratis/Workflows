@@ -53,6 +53,11 @@ class WorkflowPermissionsTests(unittest.TestCase):
             with self.subTest(case="invalid YAML"):
                 result = check(directory)
                 self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
+            (directory / "invalid.yml").write_text("on: push\npermissions: " + "[" * 5000 + "]" * 5000 + "\n", encoding="utf-8")
+            with self.subTest(case="parser crash"):
+                result = check(directory)
+                self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
+                self.assertNotIn("Traceback", result.stderr)
 
     def test_filename_cannot_emit_a_github_actions_log_command(self):
         with tempfile.TemporaryDirectory() as temporary:
