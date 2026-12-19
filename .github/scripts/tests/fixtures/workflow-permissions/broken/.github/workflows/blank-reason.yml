@@ -1,0 +1,12 @@
+name: blank-reason.yml
+
+on: push
+
+permissions:
+  issues: write
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    steps:
+      - run: echo verified

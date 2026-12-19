@@ -1,0 +1,6 @@
+- workflow: actions-usage-report.yml
+  reason: The scheduled usage report creates and updates its tracking issue.
+
+- workflow: bootstrap-common-workflows.yml
+  jobs: [bootstrap]
+  reason: The bootstrap job records the rollout verdict as a commit status in Workflows.

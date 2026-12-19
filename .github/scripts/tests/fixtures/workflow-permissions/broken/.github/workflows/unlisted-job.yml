@@ -1,0 +1,21 @@
+name: unlisted-job.yml
+
+on: push
+
+permissions:
+  contents: read
+  issues: write
+
+jobs:
+  publish:
+    permissions:
+      packages: write
+    runs-on: ubuntu-latest
+    steps:
+      - run: echo publish
+  unrelated:
+    permissions:
+      issues: write
+    runs-on: ubuntu-latest
+    steps:
+      - run: echo verified

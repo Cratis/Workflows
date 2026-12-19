@@ -33,6 +33,8 @@ on:
       - ".github/scripts/bootstrap-common-workflows.sh"
   workflow_dispatch:
 
+permissions: {}
+
 env:
   # Repositories to skip when bootstrapping.
   # Workflows  - this repo; it holds the reusable workflows themselves

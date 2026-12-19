@@ -1124,8 +1124,9 @@ either fails the test.
 
 The shared installer pins actionlint 1.7.12 and verifies the Linux amd64/arm64
 archive checksum. `workflow-lint.yml` accepts `runs-on` (default `ubuntu-latest`),
-`workflows-ref` (default `main`), `shellcheck` (default `false`), `zizmor` (default
-`report`), and `extra-files` (a space-separated list of additional paths). It always lints all caller workflows,
+`workflows-ref` (default `main`), `shellcheck` (default `false`), `zizmor` and
+`permissions` (both default `report`), and `extra-files` (a space-separated list
+of additional paths). It always lints all caller workflows,
 including when extra files are supplied. It prefers the caller's
 `.github/actionlint.yaml` or `.github/actionlint.yml`, otherwise uses the shared
 configuration. The shared config recognizes Cratis runner labels and ignores
@@ -1150,13 +1151,41 @@ justify findings in the caller's config, then set
 `zizmor: blocking` on the reusable workflow call once the offline audit is clean.
 Workflows' own smoke call remains in report mode while existing findings are triaged.
 
+The `permissions` input checks `.github/workflows/` in the caller repository:
+
+- `report` (default): print violations without failing on them; checker errors still fail.
+- `blocking`: fail on violations or checker errors.
+- `off`: skip the permissions check without changing actionlint or zizmor.
+
+Every workflow must declare top-level `permissions`. Use `permissions: {}` for
+no access, `read-all`, or a read-only map. Workflows triggered **only** by
+`workflow_call` are exempt because the caller grants the token permissions.
+Any write scope, including `write-all`, needs an exception. Prefer granting only
+the necessary scopes on the job that needs them.
+
+Put exceptions in the **caller** repository's `.github/workflow-permissions.yml`
+(or `.yaml`, not both). Each list entry names the workflow file basename and has
+a non-empty `reason`. Omit `jobs` to authorize workflow-level writes only; to
+authorize job-level writes, list the exact job IDs. Without this file, no writes
+are allowed by the check.
+
+```yaml
+- workflow: usage-report.yml
+  reason: The scheduled workflow updates the issue that tracks usage.
+- workflow: publish.yml
+  jobs: [publish-package]
+  reason: This job publishes the package to the GitHub Packages registry.
+```
+
 For local checks, install actionlint, zizmor, shellcheck, and Python's PyYAML:
 
 ```bash
 actionlint
 actionlint .github/templates/publish.template.yml
 zizmor --offline .github/workflows .github/actions
+python3 .github/scripts/verify-workflow-permissions.py --dir .github/workflows
 python3 -B .github/scripts/tests/workflow-lint.test.py
+python3 -B .github/scripts/tests/workflow-permissions.test.py
 ```
 
 The test proves a broken workflow fails with `expression`, `job-needs` and
