@@ -63,8 +63,9 @@ normally start other workflows. Start with `dry-run: true` before enabling write
 
 `.github/workflows/update-packages.yml` updates detected NuGet, NPM, Gradle and
 Mix dependencies in the **calling repository**. Existing callers retain their
-runner, token fallback, ecosystem commands, and legacy direct-push/rebase behavior.
-Nothing opts a repository into PRs or a release policy automatically.
+runner, token fallback and ecosystem commands. Publication defaults to a pull
+request; set `publication-mode: direct` to keep the legacy direct-push/rebase behavior.
+Nothing opts a repository into a release policy automatically.
 
 NPM keeps the existing `npx npm-check-updates -u -w -x "$exclusions"` command,
 without a `--dep` override. ncu's default sections (which exclude peers) and each
@@ -92,7 +93,7 @@ dedupe.
 | Optional input | Default | Contract |
 |---|---|---|
 | `post-update-command` | Empty (skipped) | Trusted Bash command in the caller root, after **all** ecosystem updates and before **any** build. Runs with `-euo pipefail`; a nonzero exit blocks both publication modes. It runs even when the updaters changed nothing, because its own changes can be the update. |
-| `publication-mode` | `direct` | `direct` retains legacy publication; `pull-request` uses the validated-candidate rules below. Other values fail. |
+| `publication-mode` | `pull-request` | `pull-request` uses the validated-candidate rules below and needs the automation App or a PAT in `PAT_WORKFLOWS` (see tokens, below), else `publish` fails. `direct` is the explicit opt-out that retains legacy publication straight to the default branch. Other values fail. |
 | `pull-request-label` | Empty (no label) | One existing, caller-chosen label, only in `pull-request` mode. Must match `[a-zA-Z0-9][a-zA-Z0-9_.:/-]*`. No comma lists, whitespace, or implicit release intent. |
 | `node-version` | `24` | Node.js version for NPM updates. Satisfies the Cratis JavaScript repositories' engine floors; a caller may override it, but the minimum is Node 22 (the peer sync script needs `fs.globSync` with array `exclude`, available from 22.14/23.7). |
 | `java-version` | `21` | JDK version for Gradle updates. A caller whose Gradle toolchain needs another JDK (for example `jvmToolchain(17)`) passes it here. |
@@ -154,7 +155,7 @@ jobs:
     uses: Cratis/Workflows/.github/workflows/update-packages.yml@REVIEWED_COMMIT_SHA
     with:
       runs-on: cratis-arc
-      publication-mode: pull-request
+      publication-mode: pull-request # the default; `direct` opts out
       nuget-package-exclusions: Cratis.Fundamentals
       post-update-command: bash .github/scripts/sync-package-image-versions.sh
       # Optional: set this variable only to the caller's intended existing label.
@@ -226,7 +227,7 @@ or start background writers.
     step is retried.
 
 These stronger staging and identity guarantees do **not** retrofit legacy `direct`
-mode's inherited `git add -A` and rebase loop. Use `pull-request` for reviewed delivery.
+mode's inherited `git add -A` and rebase loop. `pull-request` is the default for reviewed delivery.
 
 ### Tokens, permissions and operational limits
 
@@ -294,6 +295,11 @@ unlike the built-in token; caller CI and branch protection still decide mergeabi
 Direct publication still requires the existing PAT actor's bypass where branch
 protection blocks direct writes. Configuring the App does not grant that bypass.
 
+- In `pull-request` mode (the default) `publish` fails early unless the automation App
+  is configured or `PAT_WORKFLOWS` holds a real PAT: a `PAT_WORKFLOWS || github.token`
+  fallback counts as no PAT, because checks on PRs opened with `github.token` do not run automatically.
+  The PAT or App needs **pull requests read/write** and **contents write**. Callers that
+  deliberately accept direct pushes set `publication-mode: direct`.
 - A classic PAT needs `repo`; a fine-grained PAT needs repository **Contents: write**,
   **Pull requests: write**, and **Metadata: read**, including access to the selected
   existing PR label. Repository branch/ruleset policies must allow the new automation
