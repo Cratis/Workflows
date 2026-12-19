@@ -43,6 +43,12 @@ ALLOWLIST = (
      "reusable workflow; concurrency inherited from caller publish.yml's 'direct-publish' queue:max group "
      "(it is called from a job with no concurrency of its own); a manual dispatch runs ungrouped - ends "
      "when the file gets a uniquely named group with queue: max"),
+    ("Direct", "release-compat-retry.yml",
+     "stateless scheduled poller: each tick re-derives pending deployments and dispatches "
+     "deploy-production.yml, which queues itself; one pending tick is enough and queued ticks would pile up"),
+    ("Studio", "publish-recheck.yml",
+     "stateless scheduled poller: each tick re-derives unpublished state and dispatches Publish, which "
+     "queues itself; one pending tick is enough and queued ticks would pile up"),
 )
 ALLOWED = {(repo, name) for repo, name, _ in ALLOWLIST}
 

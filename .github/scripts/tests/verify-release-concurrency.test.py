@@ -145,8 +145,9 @@ class SubjectNameTests(unittest.TestCase):
 
 class OrganizationTests(unittest.TestCase):
     def setUp(self):
-        # Scope the sweep to the Studio entry so each fake organization need not carry every allowlisted file.
-        studio = tuple(entry for entry in checker.ALLOWLIST if entry[0] == "Studio")
+        # Scope the sweep to the Studio publish.yml entry so each fake organization need not carry every
+        # allowlisted file.
+        studio = tuple(entry for entry in checker.ALLOWLIST if entry[:2] == ("Studio", "publish.yml"))
         for name, value in (("ALLOWLIST", studio), ("ALLOWED", {entry[:2] for entry in studio})):
             patcher = patch.object(checker, name, value)
             patcher.start()
