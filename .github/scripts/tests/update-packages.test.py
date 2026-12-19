@@ -341,7 +341,7 @@ class UpdatePackagesTests(unittest.TestCase):
             for configured in (False, True):
                 with self.subTest(mode=mode, configured=configured):
                     self.env.update(PUBLICATION_MODE=mode, APP_ID="123" if configured else "",
-                                    HAS_APP_PRIVATE_KEY=str(configured).lower())
+                                    HAS_APP_PRIVATE_KEY=str(configured).lower(), HAS_PAT="true")
                     self.assert_step_ok(AUTH)
                     expected = str(configured and mode == "pull-request").lower()
                     self.assertEqual((self.root / "step-output").read_text(), f"use-app={expected}\n")
@@ -351,12 +351,26 @@ class UpdatePackagesTests(unittest.TestCase):
         for mode in ("pull-request", "direct"):
             for app_id, has_key in (("123", "false"), ("", "true")):
                 with self.subTest(mode=mode, app_id=app_id, has_key=has_key):
-                    self.env.update(PUBLICATION_MODE=mode, APP_ID=app_id, HAS_APP_PRIVATE_KEY=has_key)
+                    self.env.update(PUBLICATION_MODE=mode, APP_ID=app_id, HAS_APP_PRIVATE_KEY=has_key, HAS_PAT="true")
                     self.assertEqual(self.run_step(AUTH), 1)
                     self.assertIn("Set both CRATIS_AUTOMATION_APP_ID and AUTOMATION_APP_PRIVATE_KEY, or neither.",
                                   self.last_result.stdout)
                     self.assertEqual((self.root / "step-output").read_text(), "")
                     self.assert_not_published()
+
+    def test_pull_request_mode_without_app_or_pat_fails_early_but_direct_is_unchanged(self):
+        for mode, has_pat, expected in (("pull-request", "false", 1), ("pull-request", "true", 0),
+                                        ("direct", "false", 0)):
+            with self.subTest(mode=mode, has_pat=has_pat):
+                self.env.update(PUBLICATION_MODE=mode, APP_ID="", HAS_APP_PRIVATE_KEY="false", HAS_PAT=has_pat)
+                self.assertEqual(self.run_step(AUTH), expected)
+                if expected:
+                    self.assertIn("::error::", self.last_result.stdout)
+                    for scope in ("pull requests read/write", "contents write"):
+                        self.assertIn(scope, self.last_result.stdout)
+                    self.assert_not_published()
+                else:
+                    self.assertEqual((self.root / "step-output").read_text(), "use-app=false\n")
 
     def test_app_mint_scope_pin_revocation_and_credential_consumers(self):
         workflow = yaml.safe_load(SOURCE)
@@ -368,6 +382,7 @@ class UpdatePackagesTests(unittest.TestCase):
             "PUBLICATION_MODE": "${{ inputs.publication-mode }}",
             "APP_ID": "${{ vars.CRATIS_AUTOMATION_APP_ID }}",
             "HAS_APP_PRIVATE_KEY": "${{ secrets.AUTOMATION_APP_PRIVATE_KEY != '' }}",
+            "HAS_PAT": "${{ secrets.PAT_WORKFLOWS != '' && secrets.PAT_WORKFLOWS != github.token }}",
         })
         self.assertEqual(mint["id"], "app-token")
         self.assertEqual(mint["if"], "steps.publication-auth.outputs.use-app == 'true'")
@@ -804,7 +819,7 @@ class UpdatePackagesTests(unittest.TestCase):
         for name in [PREFLIGHT, HOOK, CHANGES, FREEZE, DIRECT_FREEZE, EXPORT, APPLY, PUBLISH, LEGACY, CACHE_KEY, *NPM_UPDATES]:
             self.assertNotIn("${{", shell(name))
         inputs = SOURCE.split("    inputs:\n", 1)[1].split("    secrets:", 1)[0]
-        for name, default in [("publication-mode", "direct"), ("post-update-command", "''"),
+        for name, default in [("publication-mode", "pull-request"), ("post-update-command", "''"),
                               ("pull-request-label", "''"), ("runs-on", "ubuntu-latest"),
                               ("npm-package-exclusions", "typescript"),
                               ("nuget-package-exclusions", "StyleCop.Analyzers")]:
