@@ -1,0 +1,13 @@
+name: hostile.yml
+
+on:
+  workflow_call:
+  pull_request_target:
+
+permissions: write-all
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    steps:
+      - run: echo verified

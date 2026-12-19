@@ -1,11 +1,13 @@
 # Copyright (c) Cratis. All rights reserved.
 # Licensed under the MIT license. See LICENSE file in the project root for full license information.
-"""Offline actionlint/zizmor red controls and reusable-workflow smoke coverage."""
+"""Offline lint red controls and reusable-workflow smoke coverage."""
 import os
 from pathlib import Path
 import re
+import shlex
 import shutil
 import subprocess
+import sys
 import tempfile
 import unittest
 
@@ -125,6 +127,36 @@ class WorkflowLintTests(unittest.TestCase):
                                         capture_output=True, text=True, timeout=30)
                 self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
                 self.assertIn("[job-needs]", result.stdout)
+
+    def test_permissions_modes_for_violations_and_checker_errors(self):
+        script = workflow_step("Check workflow token permissions")["run"]
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            runner_temp = root / "runner"
+            bin_path = runner_temp / "workflow-permissions/bin"
+            bin_path.mkdir(parents=True)
+            python = bin_path / "python3"
+            # Preserve the interpreter's venv when the offline suite runs in one.
+            python.write_text(f'#!/bin/bash\nexec {shlex.quote(sys.executable)} "$@"\n', encoding="utf-8")
+            python.chmod(0o755)
+            shared = root / ".cratis-workflows/.github/scripts"
+            shared.mkdir(parents=True)
+            shutil.copy(ROOT / ".github/scripts/verify-workflow-permissions.py", shared)
+            shutil.copytree(FIXTURES.parent / "workflow-permissions/security/.github", root / ".github")
+            for mode, expected in [("blocking", 1), ("report", 0), ("off", 0), ("invalid", 1)]:
+                with self.subTest(mode=mode):
+                    env = dict(os.environ, PERMISSIONS_MODE=mode, RUNNER_TEMP=str(runner_temp))
+                    result = subprocess.run(["bash", "-c", script], cwd=root, env=env,
+                                            capture_output=True, text=True, timeout=30)
+                    self.assertEqual(result.returncode, expected, result.stdout + result.stderr)
+                    self.assertEqual("hostile.yml" in result.stdout, mode in ("blocking", "report"))
+
+            # Report mode must not turn infrastructure/parser errors into a pass.
+            shutil.rmtree(root / ".github")
+            env = dict(os.environ, PERMISSIONS_MODE="report", RUNNER_TEMP=str(runner_temp))
+            result = subprocess.run(["bash", "-c", script], cwd=root, env=env,
+                                    capture_output=True, text=True, timeout=30)
+            self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
 
     def test_zizmor_blocking_fails_and_report_prints_the_same_findings(self):
         for mode in ["blocking", "report"]:

@@ -21,6 +21,10 @@ on:
         description: Security audit mode (report, blocking, or off); offline, no token required.
         type: string
         default: report
+      permissions:
+        description: Workflow token permission check mode (report, blocking, or off).
+        type: string
+        default: report
       extra-files:
         description: Space-separated additional workflow files, such as templates, to lint.
         type: string
@@ -69,6 +73,33 @@ jobs:
           files=(.github/workflows/*.yml .github/workflows/*.yaml)
           read -r -a extra_files <<< "$EXTRA_FILES"
           actionlint "${args[@]}" "${files[@]}" "${extra_files[@]}"
+
+      - name: Install workflow permissions checker dependency
+        if: inputs.permissions == 'report' || inputs.permissions == 'blocking'
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 -m venv "$RUNNER_TEMP/workflow-permissions"
+          "$RUNNER_TEMP/workflow-permissions/bin/python3" -m pip install 'PyYAML==6.0.3'
+
+      - name: Check workflow token permissions
+        shell: bash
+        env:
+          PERMISSIONS_MODE: ${{ inputs.permissions }}
+        run: |
+          set -euo pipefail
+          case "$PERMISSIONS_MODE" in
+            report|blocking) ;;
+            off) exit 0 ;;
+            *) echo 'Invalid permissions mode (expected report, blocking, or off)' >&2; exit 1 ;;
+          esac
+          status=0
+          "$RUNNER_TEMP/workflow-permissions/bin/python3" -B \
+            .cratis-workflows/.github/scripts/verify-workflow-permissions.py --dir .github/workflows || status=$?
+          if [ "$PERMISSIONS_MODE" = report ] && [ "$status" -eq 1 ]; then
+            exit 0
+          fi
+          exit "$status"
 
       - name: Install zizmor
         if: inputs.zizmor != 'off'

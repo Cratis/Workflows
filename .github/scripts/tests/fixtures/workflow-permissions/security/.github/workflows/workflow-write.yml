@@ -1,0 +1,11 @@
+name: workflow-write.yml
+
+"on": [workflow_call, push]
+
+permissions: write-all
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    steps:
+      - run: echo verified

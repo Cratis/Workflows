@@ -1,0 +1,18 @@
+name: job-write.yml
+
+on: push
+
+permissions:
+  contents: read
+
+jobs:
+  publish:
+    permissions:
+      packages: write
+    runs-on: ubuntu-latest
+    steps:
+      - run: echo publish
+  verify:
+    runs-on: ubuntu-latest
+    steps:
+      - run: echo verified

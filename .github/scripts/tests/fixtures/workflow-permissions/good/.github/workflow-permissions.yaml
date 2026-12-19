@@ -1,0 +1,5 @@
+- workflow: workflow-write.yml
+  reason: This workflow records the result in a tracking issue.
+- workflow: job-write.yml
+  jobs: [publish]
+  reason: This job needs to publish packages.

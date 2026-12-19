@@ -1,0 +1,11 @@
+name: missing-reason.yml
+
+on: push
+
+permissions: {}
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    steps:
+      - run: echo verified

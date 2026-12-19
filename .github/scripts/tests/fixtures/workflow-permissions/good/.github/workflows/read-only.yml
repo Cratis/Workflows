@@ -1,0 +1,13 @@
+name: read-only.yml
+
+on: push
+
+permissions:
+  contents: read
+  issues: none
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    steps:
+      - run: echo verified
