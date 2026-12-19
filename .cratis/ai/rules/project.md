@@ -1,3 +1,5 @@
+First, read the shared rules at `.cratis/ai/rules/general.md` from the repository root.
+
 # Workflows — project context
 
 Organization-owned reusable GitHub Actions workflows for the Cratis
