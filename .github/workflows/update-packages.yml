@@ -20,8 +20,10 @@ name: Update Packages
 # (private repositories on plans without organization-level secret
 # support) fall back to the workflow's own GITHUB_TOKEN. This workflow
 # deliberately declares no permissions block, preserving caller inheritance.
-# GITHUB_TOKEN callers need contents: write, and pull-requests: write for PR
-# mode; the reusable workflow cannot elevate its caller's token permissions.
+# GITHUB_TOKEN callers need contents: write and publication-mode: direct; the
+# default pull-request mode refuses GITHUB_TOKEN (checks on its pull requests
+# do not run) and needs the automation App or a PAT_WORKFLOWS PAT. The
+# reusable workflow cannot elevate its caller's token permissions.
 # PAT-based pushes are not affected by GITHUB_TOKEN permissions. See README
 # for PR-creation policy and downstream event/CI differences between tokens.
 #
