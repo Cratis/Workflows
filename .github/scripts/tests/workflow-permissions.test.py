@@ -67,9 +67,7 @@ class WorkflowPermissionsTests(unittest.TestCase):
             self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
             self.assertFalse(any(line.startswith("::warning::") for line in result.stdout.splitlines()))
 
-    # Adding permissions to these two bootstrapped callers rewrites them in every organization repository, so it ships
-    # as its own reviewed rollout; until then they are the only allowed violations. Empty this set with that change.
-    PENDING_BOOTSTRAP_ROLLOUT = {"cleanup-pr-artifacts.yml", "update-packages.yml"}
+    PENDING_BOOTSTRAP_ROLLOUT = set()
 
     def test_bootstrapped_workflows_pass_without_exceptions(self):
         source = BOOTSTRAP.read_text(encoding="utf-8")
