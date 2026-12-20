@@ -641,7 +641,7 @@ function requiredDowngradeVersion(id, required, current) {
 
 function downgradeRequirements(output) {
   const requirements = new Map();
-  const pattern = /\bNU1109: Detected package downgrade: ([A-Za-z0-9_.-]+) from (\S+) to centrally defined (\S+)\./g;
+  const pattern = /\bNU1(?:109|605): (?:Warning As Error: )?Detected package downgrade: ([A-Za-z0-9_.-]+) from (\S+) to (?:centrally defined )?(\S+?)\.(?=\s|$)/g;
   for (const [, id, required, current] of output.matchAll(pattern)) {
     const version = requiredDowngradeVersion(id, required, current);
     const previous = requirements.get(id.toLowerCase());
