@@ -106,8 +106,15 @@ rm -f "$tree_sha_error"
 subtree_error=$(mktemp)
 subtree=$(gh api "repos/Cratis/${repo}/git/trees/${tree_sha}?recursive=1" \
   2>"$subtree_error") && subtree_ok=true || subtree_ok=false
-if [ "$subtree_ok" != "true" ] \
-  || ! jq -e '.truncated == false and (.tree | type == "array")' <<<"$subtree" >/dev/null 2>&1; then
+# A very large repository's recursive tree comes back truncated. That is a complete answer to
+# "can the tree be read", but not to "what does the tree hold", so each template path is then
+# looked up on its own at the commit being rewritten. An unreadable tree still stops the run.
+tree_truncated=false
+if [ "$subtree_ok" = "true" ] && jq -e '.truncated == true and (.tree | type == "array")' <<<"$subtree" >/dev/null 2>&1; then
+  tree_truncated=true
+fi
+if [ "$tree_truncated" != "true" ] && { [ "$subtree_ok" != "true" ] \
+  || ! jq -e '.truncated == false and (.tree | type == "array")' <<<"$subtree" >/dev/null 2>&1; }; then
   subtree_api_error=$(cat "$subtree_error" 2>/dev/null || true)
   echo "::error::Could not get tree for ${repo}"
   [ -n "$subtree_api_error" ] && echo "  API error: $subtree_api_error"
@@ -123,9 +130,14 @@ rm -f "$subtree_error"
 files_up_to_date=true
 while IFS=' ' read -r chk_path chk_sha; do
   [ -z "$chk_path" ] && continue
-  existing_sha=$(echo "$subtree" | jq -r \
-    --arg p "$chk_path" \
-    '.tree[] | select(.path == $p) | .sha // empty' 2>/dev/null || true)
+  if [ "$tree_truncated" = "true" ]; then
+    existing_sha=$(gh api "repos/Cratis/${repo}/contents/${chk_path}?ref=${head_sha}" \
+      --jq '.sha // empty' 2>/dev/null || true)
+  else
+    existing_sha=$(echo "$subtree" | jq -r \
+      --arg p "$chk_path" \
+      '.tree[] | select(.path == $p) | .sha // empty' 2>/dev/null || true)
+  fi
   if [ "$existing_sha" != "$chk_sha" ]; then
     files_up_to_date=false
     break

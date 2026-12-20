@@ -83,6 +83,14 @@ elif method == 'GET' and endpoint.startswith(target + '/git/trees/'):
         print('{"message":"Server Error"}')
         sys.exit(1)
     result = {'truncated': mode == 'target-tree-truncated', 'tree': s['trees'][s['target_tree']]}
+elif method == 'GET' and endpoint.startswith(target + '/contents/'):
+    path, _, query = endpoint[len(target + '/contents/'):].partition('?')
+    assert query == 'ref=' + s['target']
+    held = [entry for entry in s['trees'][s['target_tree']] if entry['path'] == path]
+    if not held:
+        print('{"message":"Not Found"}')
+        sys.exit(1)
+    result = {'sha': held[0]['sha']}
 elif method == 'POST' and endpoint == target + '/git/blobs':
     data = base64.b64decode(body['content'])
     oid = blob(data)
@@ -193,8 +201,14 @@ class Propagate(unittest.TestCase):
                 if mode.startswith('wrong') or mode == 'failed-read':
                     self.assertEqual(self.state['commits'], {})
 
+    def test_a_truncated_target_tree_is_read_path_by_path_and_the_templates_are_still_written(self):
+        self.fresh('target-tree-truncated')
+        self.run_script()
+        self.assertEqual(len(self.patches()), 1)
+        self.assertEqual(set(self.state['blobs'].values()), {'current content\n'})
+
     def test_unreadable_source_blob_or_target_tree_or_mismatched_blob_writes_nothing(self):
-        for mode in ['source-blob-fails', 'blob-mismatch', 'target-tree-fails', 'target-tree-truncated']:
+        for mode in ['source-blob-fails', 'blob-mismatch', 'target-tree-fails']:
             with self.subTest(mode=mode):
                 self.fresh(mode)
                 self.run_script(result=1)
