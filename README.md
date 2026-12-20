@@ -306,11 +306,10 @@ protection blocks direct writes. Configuring the App does not grant that bypass.
   branch, and deleting a superseded one. PR mode does not require default-branch
   bypass. The same permissions cover listing, commenting on and closing superseded
   PRs; no further permission is needed.
-- `GITHUB_TOKEN` needs caller-granted `contents: write` and `pull-requests: write`.
-  The caller cannot elevate beyond organization/repository policy, and the existing
-  **Allow GitHub Actions to create and approve pull requests** policy must permit PR
-  creation. A disabled policy or missing permission is a blocking error, not a reason
-  to fall back to direct pushes or change settings.
+- `GITHUB_TOKEN` alone is refused in this mode (see above). With `publication-mode: direct`
+  it needs caller-granted `contents: write`; the caller cannot elevate beyond
+  organization/repository policy. A missing permission is a blocking error, not a
+  reason to change settings.
 - [Events created using `GITHUB_TOKEN`](https://docs.github.com/en/actions/how-tos/writing-workflows/choosing-when-your-workflow-runs/triggering-a-workflow#triggering-a-workflow-from-a-workflow)
   generally do not trigger downstream workflows (except explicit dispatch events).
   A PR created successfully with that token therefore does **not** prove PR checks
