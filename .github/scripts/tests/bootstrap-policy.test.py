@@ -114,7 +114,14 @@ elif method == 'GET' and '/git/commits/' in endpoint:
     result = s['commits'][endpoint.split('/')[-1]]
 elif method == 'GET' and '/git/trees/' in endpoint:
     sha = endpoint.split('/')[-1].split('?')[0]
-    result = {'tree':s['trees'][sha], 'truncated':s.get('truncated',False)}
+    if s.get('truncated_recursive') and '?recursive=1' in endpoint and sha != 'c'*40:
+        result = {'tree':[], 'truncated':True}
+    elif s.get('truncated_recursive') and sha == 'b'*40:
+        result = {'tree':[{'path':'.github','type':'tree','sha':'c'*40,'mode':'040000'}], 'truncated':False}
+    elif s.get('truncated_recursive') and sha == 'c'*40:
+        result = {'tree':[dict(e, path=e['path'][len('.github/'):]) for e in s['trees']['b'*40] if e['path'].startswith('.github/')], 'truncated':False}
+    else:
+        result = {'tree':s['trees'][sha], 'truncated':s.get('truncated',False)}
 elif method == 'GET' and '/git/blobs/' in endpoint:
     sha = endpoint.split('/')[-1]
     if s.get('fail_discovery') or sha in s.get('fail_blobs', []): error = 'HTTP 503 discovery failed'
@@ -274,6 +281,11 @@ class BootstrapPolicyTests(unittest.TestCase):
                 self.run_bootstrap(expected=1)
                 self.assertEqual(self.state['tree_writes'], [])
                 self.assertEqual(self.state['patches'], 0)
+
+    def test_a_truncated_recursive_tree_is_read_through_its_github_directory(self):
+        self.initialize({'.github/workflows/publish.yml': 'uses: Cratis/release-action@v1\n'}, truncated_recursive=True)
+        self.run_bootstrap()
+        self.assertTrue(self.state['tree_writes'])
 
     def test_nonreleasing_and_arc_kotlin_callers_do_not_require_intent(self):
         for repo, files in [('Example', {}), ('Arc.Kotlin', {LEGACY[1]: base64.b64decode(PAYLOADS[LEGACY[1]]).decode()})]:

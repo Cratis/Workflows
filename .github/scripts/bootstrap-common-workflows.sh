@@ -752,6 +752,27 @@ update_repo() {
   subtree_error=$(mktemp)
   subtree=$(gh api "repos/Cratis/$repo/git/trees/$tree_sha?recursive=1" \
     2>"$subtree_error" || true)
+  # A very large repository's recursive tree comes back truncated. Everything read from the tree below lives under
+  # .github, so the tree of that directory alone, with its paths made whole again, answers the same questions. A
+  # tree that is unreadable, or a root that is itself truncated, still skips the repository.
+  if echo "$subtree" | jq -e '.truncated == true' >/dev/null 2>&1; then
+    root_tree=$(gh api "repos/Cratis/$repo/git/trees/$tree_sha" 2>"$subtree_error" || true)
+    if echo "$root_tree" | jq -e '.truncated != true and (.tree | type == "array")' >/dev/null 2>&1; then
+      github_sha=$(echo "$root_tree" | jq -r '.tree[] | select(.path == ".github" and .type == "tree") | .sha')
+      if [ -z "$github_sha" ]; then
+        subtree='{"truncated":false,"tree":[]}'
+      else
+        github_tree=$(gh api "repos/Cratis/$repo/git/trees/$github_sha?recursive=1" 2>"$subtree_error" || true)
+        if echo "$github_tree" | jq -e '.truncated != true and (.tree | type == "array")' >/dev/null 2>&1; then
+          subtree=$(echo "$github_tree" | jq -c '{truncated: false, tree: [.tree[] | .path = ".github/" + .path]}')
+        else
+          subtree=""
+        fi
+      fi
+    else
+      subtree=""
+    fi
+  fi
   if ! echo "$subtree" | jq -e '.truncated != true and (.tree | type == "array")' >/dev/null 2>&1; then
     subtree_api_error=$(cat "$subtree_error" 2>/dev/null || true)
     echo "  ⚠ Could not get tree for $repo, skipping"
