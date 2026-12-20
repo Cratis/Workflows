@@ -83,6 +83,14 @@ on:
         type: string
         required: false
         default: '21'
+      gradle-build-arguments:
+        description: >-
+          Extra arguments for the Gradle verification build, such as -x test for a
+          repository whose tests need a service the update job does not start (the
+          update pull request runs the repository's own CI, which does). Empty by default.
+        type: string
+        required: false
+        default: ''
       post-update-command:
         description: >-
           Optional trusted Bash command in the caller repository root, after all
@@ -1932,7 +1940,12 @@ jobs:
 
       - name: Build Gradle
         if: steps.detect.outputs.update_gradle == 'true' && steps.changes.outputs.changed == 'true'
-        run: ./gradlew build --no-daemon
+        env:
+          GRADLE_BUILD_ARGUMENTS: ${{ inputs.gradle-build-arguments }}
+        run: |
+          # The arguments are the caller's own trusted workflow input, split on spaces into words, never evaluated.
+          read -r -a extra <<< "${GRADLE_BUILD_ARGUMENTS:-}"
+          ./gradlew build --no-daemon ${extra[@]+"${extra[@]}"}
 
       - name: Build Mix
         if: steps.detect.outputs.update_mix == 'true' && steps.changes.outputs.changed == 'true'
