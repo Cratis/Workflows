@@ -842,6 +842,13 @@ require('node:module').syncBuiltinESMExports();
     assert.equal(w.cli('verify', '--state-dir', w.state).status, 0);
   });
 
+  it('repairs a central pin from an NU1605 downgrade reported as a warning treated as an error', () => {
+    const w = repairWork(['Project.csproj : error NU1605: Warning As Error: Detected package downgrade: Microsoft.Extensions.DependencyModel from 10.0.15 to 10.0.14. Reference the package directly from the project to select a different version.']);
+    const result = w.cli('restore', '--state-dir', w.state);
+    assert.equal(result.status, 0, result.stderr);
+    assert.match(w.read('Nested/Directory.Packages.props'), /10\.0\.15/);
+  });
+
   it('honors case-insensitive exclusions without writing any central pins', () => {
     const w = repairWork([downgrade()]);
     const before = w.read('Nested/Directory.Packages.props');
