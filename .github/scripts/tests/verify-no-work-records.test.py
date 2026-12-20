@@ -121,6 +121,12 @@ class Guard(unittest.TestCase):
                                  EXTRA_ALLOWED_PATHS="product-docs/")
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 
+    def test_a_directory_the_repository_names_may_hold_prompt_files_but_the_built_in_ones_may_not(self):
+        files = CLEAN + ["harness/prompt-common.md"]
+        self.assertEqual(self.run_script(self.fixture(files)).returncode, 1)
+        self.assertEqual(self.run_script(self.fixture(files), EXTRA_ALLOWED_PATHS="harness/").returncode, 0)
+        self.assertEqual(self.run_script(self.fixture(CLEAN + ["docs/prompt-common.md"])).returncode, 1)
+
     def test_legacy_extra_allowed_root_shapes_remain_allowed(self):
         for name in ["PLAN.md", "DESIGN.md", "REPORT.md", "STATUS.md"]:
             for allowed in [name, name[:-3]]:

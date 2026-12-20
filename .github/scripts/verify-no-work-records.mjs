@@ -22,7 +22,9 @@ const splitInput = value => (value ?? '').split(',').map(part => part.trim()).fi
 
 export function checkPaths(files, environment = process.env) {
     const allowed = new Set([...rootNames, ...splitInput(environment.EXTRA_ALLOWED).map(name => name.replace(/\.md$/i, '').toUpperCase())]);
-    const docs = ['decisions', 'Documentation', 'docs', 'Knowledge', 'evidence', 'governance', ...splitInput(environment.EXTRA_ALLOWED_PATHS)].map(path => `${path.replace(/\/$/, '').toLowerCase()}/`);
+    const prefixOf = path => `${path.replace(/\/$/, '').toLowerCase()}/`;
+    const extraDocs = splitInput(environment.EXTRA_ALLOWED_PATHS).map(prefixOf);
+    const docs = [...['decisions', 'Documentation', 'docs', 'Knowledge', 'evidence', 'governance'].map(prefixOf), ...extraDocs];
     const violations = [];
     for (const path of files) {
         let rule;
@@ -36,7 +38,10 @@ export function checkPaths(files, environment = process.env) {
             if (!path.includes('/') && /^[A-Z][A-Z0-9_.-]*[A-Z0-9]\.md$/.test(path) && !allowedRoot) {
                 rule = 'root-document';
             } else if (!/^\.(claude|github|pi|agents|cratis)\//.test(path) && !vendored.test(path)) {
-                if (legacySession.test(path) || session.test(path)) {
+                // A directory a repository names itself (benchmark prompts, recorded analysis) holds files that are
+                // named like session prompts without being them; the built-in documentation folders never get this.
+                const namedByRepository = extraDocs.some(prefix => path.toLowerCase().startsWith(prefix));
+                if ((legacySession.test(path) || session.test(path)) && !namedByRepository) {
                     rule = 'session';
                 } else if (shape.test(path) && !allowedRoot && !documentation) {
                     rule = 'work-record-shape';
