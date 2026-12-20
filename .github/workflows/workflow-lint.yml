@@ -74,6 +74,13 @@ jobs:
           read -r -a extra_files <<< "$EXTRA_FILES"
           actionlint "${args[@]}" "${files[@]}" "${extra_files[@]}"
 
+      # Self-hosted runner images (cratis-arc-small) ship python3 without ensurepip/venv.
+      - name: Set up Python for the workflow permissions checker
+        if: inputs.permissions == 'report' || inputs.permissions == 'blocking'
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.12'
+
       - name: Install workflow permissions checker dependency
         if: inputs.permissions == 'report' || inputs.permissions == 'blocking'
         shell: bash
