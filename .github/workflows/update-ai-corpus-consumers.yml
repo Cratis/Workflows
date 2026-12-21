@@ -21,6 +21,10 @@ on:
         description: Optional comma-separated list of exact Cratis repository names (without owner).
         type: string
         default: ''
+      include-private:
+        description: Include non-public consumers. Only set this in a private caller.
+        type: boolean
+        default: false
       close-superseded:
         description: Allow closing proven superseded manual corpus PRs after delivery.
         type: boolean
@@ -94,8 +98,10 @@ jobs:
         env:
           GH_TOKEN: ${{ steps.discovery-token.outputs.token }}
           REPOSITORIES: ${{ inputs.repositories }}
+          INCLUDE_PRIVATE: ${{ inputs.include-private }}
         run: |
-          jq -n '{only: (env.REPOSITORIES | split(",") | map(gsub("^\\s+|\\s+$"; "")) | map(select(length > 0)) | unique)}' \
+          jq -n '{includePrivate: (env.INCLUDE_PRIVATE == "true"),
+            only: (env.REPOSITORIES | split(",") | map(gsub("^\\s+|\\s+$"; "")) | map(select(length > 0)) | unique)}' \
             > "$RUNNER_TEMP/discover-input.json"
           node controller/.github/scripts/update-ai-corpus-consumers.mjs discover \
             --json-in "$RUNNER_TEMP/discover-input.json" --json-out "$RUNNER_TEMP/discovery.json"

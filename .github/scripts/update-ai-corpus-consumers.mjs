@@ -34,14 +34,25 @@ function deliveryOf(configuration) {
     return delivery === undefined ? defaultDelivery : delivery;
 }
 
-export async function discover(repos, readFile, only = []) {
-    if (!repos.length) throw new Error('The organization repository list is empty');
+function rejectedSelections(repos, only, includePrivate) {
+    const names = new Set(repos.map(repo => repo.name));
+    const rejected = only.filter(name => !names.has(name));
+    if (includePrivate) return rejected.map(repo => ({ repo, reason: 'failed:unknown-repository' }));
+    if (rejected.length === 0) return [];
+    // A name absent from the public listing may be private or invisible to the App.
+    return [{ repo: '(selection)', reason: `failed: selected repositories not verified as public: ${rejected.length}` }];
+}
+
+function discoveryScope(repos, only, includePrivate) {
+    if (!repos.length && (includePrivate || !only.length)) throw new Error('The organization repository list is empty');
+    const visible = includePrivate ? repos : repos.filter(repo => repo.visibility === 'public' && repo.private === false);
+    return { visible, skipped: rejectedSelections(visible, only, includePrivate) };
+}
+
+export async function discover(repos, readFile, only = [], includePrivate = false) {
+    const { visible, skipped } = discoveryScope(repos, only, includePrivate === true);
     const matrix = [];
-    const skipped = [];
-    for (const repo of only.filter(name => !repos.some(entry => entry.name === name))) {
-        skipped.push({ repo, reason: 'failed:unknown-repository' });
-    }
-    for (const { name: repo, archived, default_branch: defaultBranch } of repos) {
+    for (const { name: repo, archived, default_branch: defaultBranch } of visible) {
         if (archived || repo.toLowerCase() === 'ai' || (only.length && !only.includes(repo))) continue;
         if (!repoPattern.test(repo) || !branchPattern.test(defaultBranch ?? '') || defaultBranch === branch) {
             skipped.push({ repo, reason: 'failed:invalid-repository' });
@@ -175,7 +186,8 @@ export function githubApi(run = command) {
         return stdout ? JSON.parse(stdout) : null;
     }
     return {
-        repos: () => request(['--paginate', '--slurp', 'orgs/Cratis/repos?per_page=100&type=all']).flat(),
+        repos: (includePrivate = false) => request(['--paginate', '--slurp',
+            `orgs/Cratis/repos?per_page=100&type=${includePrivate === true ? 'all' : 'public'}`]).flat(),
         get: path => request([path]),
         pages: path => request(['--paginate', '--slurp', `${path}${path.includes('?') ? '&' : '?'}per_page=100`]).flat(),
         send: (method, path, data) => request(['--method', method, path, '--input', '-'], data),
@@ -642,7 +654,8 @@ async function main([subcommand, inFlag, input, outFlag, output]) {
     let result;
     if (subcommand === 'discover') {
         const api = githubApi();
-        result = await discover(api.repos(), api.readFile, settings.only);
+        const includePrivate = settings.includePrivate === true;
+        result = await discover(api.repos(includePrivate), api.readFile, settings.only, includePrivate);
     } else if (subcommand === 'update') {
         const { workspace, cli } = settings;
         const borrower = join(workspace, 'consumer');

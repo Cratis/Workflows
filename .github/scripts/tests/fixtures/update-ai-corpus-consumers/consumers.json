@@ -1,17 +1,17 @@
 {
     "pages": [
         [
-            { "name": "AI", "default_branch": "main" },
-            { "name": "Archived", "default_branch": "main", "archived": true },
-            { "name": "NoConfig", "default_branch": "main" },
-            { "name": "Subscription", "default_branch": "main" },
-            { "name": "Invalid", "default_branch": "main" }
+            { "name": "AI", "default_branch": "main", "visibility": "public", "private": false },
+            { "name": "Archived", "default_branch": "main", "visibility": "public", "private": false, "archived": true },
+            { "name": "NoConfig", "default_branch": "main", "visibility": "public", "private": false },
+            { "name": "Subscription", "default_branch": "main", "visibility": "public", "private": false },
+            { "name": "Invalid", "default_branch": "main", "visibility": "public", "private": false }
         ],
         [
-            { "name": "Vendored", "default_branch": "next" },
-            { "name": "Train", "default_branch": "main" },
-            { "name": "OptOut", "default_branch": "main" },
-            { "name": "UnknownDelivery", "default_branch": "main" }
+            { "name": "Vendored", "default_branch": "next", "visibility": "public", "private": false },
+            { "name": "Train", "default_branch": "main", "visibility": "public", "private": false },
+            { "name": "OptOut", "default_branch": "main", "visibility": "public", "private": false },
+            { "name": "UnknownDelivery", "default_branch": "main", "visibility": "public", "private": false }
         ]
     ],
     "config": {

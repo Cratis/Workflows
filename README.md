@@ -452,6 +452,12 @@ of a stable `Cratis/AI` release. It discovers non-archived Cratis repositories
 skipped. The workflow checks out the release tag, verifies its commit against
 `ai-sha`, and runs the pinned `Cratis.Cli` against that clean local source.
 
+Discovery includes only public repositories by default. Public callers such as
+`Cratis/AI` must keep `include-private: false` and must not list private names
+in `repositories`: GitHub prints reusable workflow inputs in the run log. The
+workflow skips names it cannot verify as public and reports only a count. To
+update private consumers, use a private caller with `include-private: true`.
+
 Call it from a trusted release workflow with `contents: read`, and pass only
 `AUTOMATION_APP_PRIVATE_KEY: ${{ secrets.AUTOMATION_APP_PRIVATE_KEY }}` under
 `secrets` (not `secrets: inherit`). Supply `ai-version` (without `v`) and
