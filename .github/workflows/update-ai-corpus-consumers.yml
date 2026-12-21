@@ -78,7 +78,9 @@ jobs:
         with:
           app-id: ${{ vars.CRATIS_AUTOMATION_APP_ID }}
           private-key: ${{ secrets.AUTOMATION_APP_PRIVATE_KEY }}
-          owner: Cratis
+          # Discovery must list the organization's repositories and read their .cratis/ai.json, so this token spans
+          # the installation; it is limited to contents:read and metadata:read. Write tokens are per repository.
+          owner: Cratis # zizmor: ignore[github-app]
           permission-contents: read
           permission-metadata: read
 
