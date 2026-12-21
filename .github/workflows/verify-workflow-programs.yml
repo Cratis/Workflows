@@ -22,6 +22,10 @@ on:
       - .github/scripts/verify-ai-corpus-impact.mjs
       - .github/workflows/verify-ai-corpus-impact.yml
       - .github/scripts/tests/verify-ai-corpus-impact.spec.mjs
+      - .github/scripts/update-ai-corpus-consumers.mjs
+      - .github/scripts/tests/update-ai-corpus-consumers.spec.mjs
+      - .github/scripts/tests/fixtures/update-ai-corpus-consumers/**
+      - .github/workflows/update-ai-corpus-consumers.yml
       - .github/workflows/verify-workflow-programs.yml
       - README.md
   push:
@@ -44,6 +48,10 @@ on:
       - .github/scripts/verify-ai-corpus-impact.mjs
       - .github/workflows/verify-ai-corpus-impact.yml
       - .github/scripts/tests/verify-ai-corpus-impact.spec.mjs
+      - .github/scripts/update-ai-corpus-consumers.mjs
+      - .github/scripts/tests/update-ai-corpus-consumers.spec.mjs
+      - .github/scripts/tests/fixtures/update-ai-corpus-consumers/**
+      - .github/workflows/update-ai-corpus-consumers.yml
       - .github/workflows/verify-workflow-programs.yml
       - README.md
 
@@ -92,3 +100,7 @@ jobs:
       - name: Verify corpus-impact guard behavior and pin
         # Offline: in-memory API fixtures; no GitHub contact.
         run: node --test .github/scripts/tests/verify-ai-corpus-impact.spec.mjs
+      - name: Check corpus consumer controller syntax
+        run: node --check .github/scripts/update-ai-corpus-consumers.mjs
+      - name: Verify corpus consumer updates offline
+        run: node --test .github/scripts/tests/update-ai-corpus-consumers.spec.mjs

@@ -1,0 +1,25 @@
+{
+    "pages": [
+        [
+            { "name": "AI", "default_branch": "main" },
+            { "name": "Archived", "default_branch": "main", "archived": true },
+            { "name": "NoConfig", "default_branch": "main" },
+            { "name": "Subscription", "default_branch": "main" },
+            { "name": "Invalid", "default_branch": "main" }
+        ],
+        [
+            { "name": "Vendored", "default_branch": "next" },
+            { "name": "Train", "default_branch": "main" },
+            { "name": "OptOut", "default_branch": "main" },
+            { "name": "UnknownDelivery", "default_branch": "main" }
+        ]
+    ],
+    "config": {
+        "Subscription": "{}",
+        "Invalid": "{broken",
+        "Vendored": "{}",
+        "Train": "{\"corpusUpdates\":{\"delivery\":\"release-candidate\"}}",
+        "OptOut": "{\"corpusUpdates\":{\"delivery\":\"off\"}}",
+        "UnknownDelivery": "{\"corpusUpdates\":{\"delivery\":\"adopt\"}}"
+    }
+}

@@ -443,6 +443,52 @@ reviewed pull requests through `update-ai-profile-subscription.yml` above.
 General improvements are proposed in `Cratis/AI`, never synchronized
 back from a consuming repository.
 
+### Update a CLI-vendored corpus
+
+`update-ai-corpus-consumers.yml` is a reusable workflow for updating consumers
+of a stable `Cratis/AI` release. It discovers non-archived Cratis repositories
+(other than `Cratis/AI`) that commit both `.cratis/ai.json` and
+`.cratis/ai.manifest.json`. Marketplace subscriptions without a manifest are
+skipped. The workflow checks out the release tag, verifies its commit against
+`ai-sha`, and runs the pinned `Cratis.Cli` against that clean local source.
+
+Call it from a trusted release workflow with `contents: read` and
+`secrets: inherit`. Supply `ai-version` (without `v`) and `ai-sha` (full commit
+SHA). The optional `cli-version` overrides the exact tool version, and `runs-on`
+defaults to `ubuntu-latest`. For a canary, set `repositories` to a comma-separated
+list such as `Workflows` and leave `apply` unset. The controller reads consumer
+state and prepares a diff in a disposable checkout; it does not write to GitHub
+in this mode. Inspect the workflow summary and `ai-corpus-update-<repository>`
+artifacts before rerunning with `apply: true`. Start with one repository, check
+its App PR and its normal checks, and then widen the selection. Stop future
+writes by turning off `apply` (or opting out per repository); revert a merged
+update through a reviewed PR.
+
+The caller must configure the `ai-corpus-updates` environment for trusted release
+refs, `vars.CRATIS_AUTOMATION_APP_ID` and `secrets.AUTOMATION_APP_PRIVATE_KEY`.
+Install the Cratis Automation App on the consumer repositories. Discovery uses
+an organization installation token with read-only contents access. Each update
+gets a repository-scoped token with Contents and Pull requests set to read in a
+dry run and write only when applying. The workflow does not push to the default
+branch or enable auto-merge.
+
+Set `corpusUpdates.delivery` in the consumer's `.cratis/ai.json`:
+
+| Value | Delivery |
+|---|---|
+| `pull-request` (default) | Open or refresh a normal `no-release` PR from `cratis/ai-corpus-update`. |
+| `release-candidate` | Prepare the same App branch and comment on an open `train/*` PR for a maintainer to fold in. Without a train, report and wait. Never push into the train. |
+| `off` | Skip the repository. |
+
+The update refuses unmanaged changes and branches with foreign commits. It
+merges the default branch into the App branch instead of force-pushing, and
+reports update or merge conflicts without overriding them. Before switching a
+consumer to train delivery, close its existing App update PR. The dry run lists
+manual corpus PRs that contain only managed changes and whose corpus revision is
+an ancestor of the target. They are never adopted, and are only commented on and
+closed after a replacement is delivered and `close-superseded: true` is set.
+Their branches are not deleted.
+
 ---
 
 ## Cleaning up PR artifacts
