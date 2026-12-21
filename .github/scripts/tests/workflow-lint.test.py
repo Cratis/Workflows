@@ -18,6 +18,7 @@ WORKFLOWS = ROOT / ".github/workflows"
 CONFIG = ROOT / ".github/actionlint.yaml"
 FIXTURES = Path(__file__).parent / "fixtures/workflow-lint"
 NOT_SMOKEABLE = {
+    "update-ai-corpus-consumers.yml": "needs a live App token; covered by offline specs",
     "close-superseded-bump-pulls.yml": "comments on and closes pull requests and deletes head branches; requires writes",
     "update-packages.yml": "requires secrets and writes package updates",
     "cleanup-pr-artifacts.yml": "requires secrets and deletes repository artifacts",

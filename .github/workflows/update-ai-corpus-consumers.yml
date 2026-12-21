@@ -1,0 +1,286 @@
+# Copyright (c) Cratis. All rights reserved.
+# Licensed under the MIT license. See LICENSE file in the project root for full license information.
+name: Update Cratis AI Corpus Consumers
+
+on:
+  workflow_call:
+    inputs:
+      ai-version:
+        description: Exact stable Cratis/AI release version, without the v prefix.
+        type: string
+        required: true
+      ai-sha:
+        description: Full commit SHA the release tag must resolve to.
+        type: string
+        required: true
+      apply:
+        description: Write to consumer repositories. The default only plans and reports updates.
+        type: boolean
+        default: false
+      repositories:
+        description: Optional comma-separated list of exact Cratis repository names (without owner).
+        type: string
+        default: ''
+      close-superseded:
+        description: Allow closing proven superseded manual corpus PRs after delivery.
+        type: boolean
+        default: false
+      cli-version:
+        description: Exact stable Cratis.Cli tool version.
+        type: string
+        default: '3.185.1'
+      runs-on:
+        description: Hosted runner label for discovery, update, and summary.
+        type: string
+        default: ubuntu-latest
+
+permissions:
+  contents: read
+
+jobs:
+  discover:
+    runs-on: ${{ inputs.runs-on }}
+    timeout-minutes: 10
+    environment: ai-corpus-updates
+    outputs:
+      matrix: ${{ steps.discover.outputs.matrix }}
+    steps:
+      - name: Validate release inputs
+        shell: bash
+        env:
+          AI_VERSION: ${{ inputs.ai-version }}
+          AI_SHA: ${{ inputs.ai-sha }}
+          CLI_VERSION: ${{ inputs.cli-version }}
+        run: |
+          stable='^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$'
+          if [[ ! "$AI_VERSION" =~ $stable || ! "$AI_SHA" =~ ^[a-fA-F0-9]{40}$ || ! "$CLI_VERSION" =~ $stable ]]; then
+            echo 'Expected a stable AI version, full AI commit SHA, and exact stable CLI version.' >&2
+            exit 1
+          fi
+
+      - name: Check out protected controller
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: Cratis/Workflows
+          ref: refs/heads/main
+          path: controller
+          persist-credentials: false
+
+      - name: Use Node.js 24
+        uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+        with:
+          node-version: 24
+          package-manager-cache: false
+
+      - name: Create read-only discovery App token
+        id: discovery-token
+        uses: actions/create-github-app-token@64ab729a6294000f5aa4a4bc0b73d1f32bc45510 # v3.3.0
+        with:
+          app-id: ${{ vars.CRATIS_AUTOMATION_APP_ID }}
+          private-key: ${{ secrets.AUTOMATION_APP_PRIVATE_KEY }}
+          # Discovery must list the organization's repositories and read their .cratis/ai.json, so this token spans
+          # the installation; it is limited to contents:read and metadata:read. Write tokens are per repository.
+          owner: Cratis # zizmor: ignore[github-app]
+          permission-contents: read
+          permission-metadata: read
+
+      - name: Discover CLI-vendored consumers
+        id: discover
+        shell: bash
+        env:
+          GH_TOKEN: ${{ steps.discovery-token.outputs.token }}
+          REPOSITORIES: ${{ inputs.repositories }}
+        run: |
+          jq -n '{only: (env.REPOSITORIES | split(",") | map(gsub("^\\s+|\\s+$"; "")) | map(select(length > 0)) | unique)}' \
+            > "$RUNNER_TEMP/discover-input.json"
+          node controller/.github/scripts/update-ai-corpus-consumers.mjs discover \
+            --json-in "$RUNNER_TEMP/discover-input.json" --json-out "$RUNNER_TEMP/discovery.json"
+          echo "matrix=$(jq -c .matrix "$RUNNER_TEMP/discovery.json")" >> "$GITHUB_OUTPUT"
+
+      - name: Upload discovery and skipped repositories
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: ai-corpus-discovery
+          path: ${{ runner.temp }}/discovery.json
+          if-no-files-found: error
+
+  update:
+    needs: discover
+    if: needs.discover.outputs.matrix != '' && needs.discover.outputs.matrix != '[]'
+    runs-on: ${{ inputs.runs-on }}
+    timeout-minutes: 20
+    environment: ai-corpus-updates
+    concurrency:
+      group: ai-corpus-update-${{ matrix.repo }}
+      queue: max
+    strategy:
+      fail-fast: false
+      max-parallel: 6
+      matrix:
+        include: ${{ fromJSON(needs.discover.outputs.matrix) }}
+    steps:
+      - name: Check out protected controller
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: Cratis/Workflows
+          ref: refs/heads/main
+          path: controller
+          persist-credentials: false
+
+      - name: Check out the exact AI release
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: Cratis/AI
+          ref: refs/tags/v${{ inputs.ai-version }}
+          path: ai-source
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Verify AI release SHA and clean source
+        shell: bash
+        env:
+          AI_SHA: ${{ inputs.ai-sha }}
+        run: |
+          actual=$(git -C ai-source rev-parse HEAD)
+          status=$(git -C ai-source status --porcelain --untracked-files=all --ignored)
+          if [[ "$actual" != "${AI_SHA,,}" || -n "$status" ]]; then
+            echo 'The AI release tag must match ai-sha in a clean checkout, including ignored files.' >&2
+            exit 1
+          fi
+
+      - name: Use .NET 11
+        uses: actions/setup-dotnet@a98b56852c35b8e3190ac28c8c2271da59106c68 # v6.0.0
+        with:
+          dotnet-version: '11.0.101'
+
+      - name: Install the pinned CLI
+        shell: bash
+        env:
+          CLI_VERSION: ${{ inputs.cli-version }}
+        run: dotnet tool install Cratis.Cli --version "$CLI_VERSION" --tool-path "$RUNNER_TEMP/cli"
+
+      - name: Use Node.js 24
+        uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+        with:
+          node-version: 24
+          package-manager-cache: false
+
+      - name: Create repository-scoped App token
+        id: app-token
+        uses: actions/create-github-app-token@64ab729a6294000f5aa4a4bc0b73d1f32bc45510 # v3.3.0
+        with:
+          app-id: ${{ vars.CRATIS_AUTOMATION_APP_ID }}
+          private-key: ${{ secrets.AUTOMATION_APP_PRIVATE_KEY }}
+          owner: Cratis
+          repositories: ${{ matrix.repo }}
+          permission-contents: ${{ inputs.apply && 'write' || 'read' }}
+          permission-pull-requests: ${{ inputs.apply && 'write' || 'read' }}
+
+      - name: Check out the consumer default branch
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: Cratis/${{ matrix.repo }}
+          ref: refs/heads/${{ matrix.defaultBranch }}
+          path: consumer
+          fetch-depth: 0
+          token: ${{ steps.app-token.outputs.token }}
+          persist-credentials: false
+
+      - name: Plan or apply the corpus update
+        shell: bash
+        env:
+          GH_TOKEN: ${{ steps.app-token.outputs.token }}
+          APP_SLUG: ${{ steps.app-token.outputs.app-slug }}
+          REPOSITORY: ${{ matrix.repo }}
+          DEFAULT_BRANCH: ${{ matrix.defaultBranch }}
+          DELIVERY: ${{ matrix.delivery }}
+          AI_VERSION: ${{ inputs.ai-version }}
+          AI_SHA: ${{ inputs.ai-sha }}
+          APPLY: ${{ inputs.apply }}
+          CLOSE_SUPERSEDED: ${{ inputs.close-superseded }}
+        run: |
+          jq -n '{repo: env.REPOSITORY, defaultBranch: env.DEFAULT_BRANCH, delivery: env.DELIVERY,
+            version: env.AI_VERSION, sha: (env.AI_SHA | ascii_downcase), apply: (env.APPLY == "true"),
+            closeSuperseded: (env.CLOSE_SUPERSEDED == "true"), appSlug: env.APP_SLUG,
+            workspace: env.GITHUB_WORKSPACE, cli: (env.RUNNER_TEMP + "/cli/cratis")}' > "$RUNNER_TEMP/update-input.json"
+          node controller/.github/scripts/update-ai-corpus-consumers.mjs update \
+            --json-in "$RUNNER_TEMP/update-input.json" --json-out "$RUNNER_TEMP/result.json"
+
+      - name: Record failures before the controller ran
+        if: always()
+        shell: bash
+        env:
+          REPOSITORY: ${{ matrix.repo }}
+        run: |
+          if [ ! -s "$RUNNER_TEMP/result.json" ]; then
+            jq -n '{repo: env.REPOSITORY, action: "fail-setup", reason: "Update setup or execution did not complete; see the job log"}' \
+              > "$RUNNER_TEMP/result.json"
+          fi
+
+      - name: Upload repository result
+        if: always()
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: ai-corpus-update-${{ matrix.repo }}
+          path: ${{ runner.temp }}/result.json
+          if-no-files-found: error
+
+  summary:
+    needs: [discover, update]
+    if: always()
+    runs-on: ${{ inputs.runs-on }}
+    timeout-minutes: 5
+    steps:
+      - name: Check out protected controller
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: Cratis/Workflows
+          ref: refs/heads/main
+          path: controller
+          persist-credentials: false
+
+      - name: Use Node.js 24
+        uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+        with:
+          node-version: 24
+          package-manager-cache: false
+
+      - name: Download discovery and repository results
+        if: needs.discover.result == 'success'
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: ai-corpus-*
+          path: ${{ runner.temp }}/ai-corpus-results
+
+      - name: Report every repository and check the outcome
+        if: always()
+        shell: bash
+        env:
+          RUN_FAILED: ${{ needs.discover.result != 'success' || (needs.update.result != 'success' && needs.update.result != 'skipped') }}
+          APPLY: ${{ inputs.apply }}
+        run: |
+          results="$RUNNER_TEMP/ai-corpus-results"
+          discovery="$results/ai-corpus-discovery/discovery.json"
+          if [ ! -f "$discovery" ]; then discovery=''; fi
+          mkdir -p "$results"
+          jq -n --arg discovery "$discovery" --arg directory "$results" \
+            '{discovery: $discovery, directory: $directory, runFailed: (env.RUN_FAILED == "true")}' > "$RUNNER_TEMP/summary-input.json"
+          status=0
+          node controller/.github/scripts/update-ai-corpus-consumers.mjs summarize \
+            --json-in "$RUNNER_TEMP/summary-input.json" --json-out "$RUNNER_TEMP/summary.json" || status=$?
+          if [ -f "$RUNNER_TEMP/summary.json" ]; then
+            {
+              if [ "$APPLY" = true ]; then echo '## Corpus updates'; else echo '## Corpus updates (dry run)'; fi
+              echo
+              jq -r .markdown "$RUNNER_TEMP/summary.json"
+            } >> "$GITHUB_STEP_SUMMARY"
+          fi
+          exit "$status"
+
+      - name: Upload combined results
+        if: always()
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: ai-corpus-summary
+          path: ${{ runner.temp }}/summary.json
+          if-no-files-found: error
