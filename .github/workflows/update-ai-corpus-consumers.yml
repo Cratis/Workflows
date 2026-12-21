@@ -33,6 +33,10 @@ on:
         description: Hosted runner label for discovery, update, and summary.
         type: string
         default: ubuntu-latest
+    secrets:
+      AUTOMATION_APP_PRIVATE_KEY:
+        description: Cratis Automation App private key. Store it as a secret of the caller's ai-corpus-updates environment and pass it by name.
+        required: true
 
 permissions:
   contents: read

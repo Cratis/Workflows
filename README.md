@@ -452,17 +452,18 @@ of a stable `Cratis/AI` release. It discovers non-archived Cratis repositories
 skipped. The workflow checks out the release tag, verifies its commit against
 `ai-sha`, and runs the pinned `Cratis.Cli` against that clean local source.
 
-Call it from a trusted release workflow with `contents: read` and
-`secrets: inherit`. Supply `ai-version` (without `v`) and `ai-sha` (full commit
-SHA). The optional `cli-version` overrides the exact tool version, and `runs-on`
-defaults to `ubuntu-latest`. For a canary, set `repositories` to a comma-separated
-list such as `Workflows` and leave `apply` unset. The controller reads consumer
-state and prepares a diff in a disposable checkout; it does not write to GitHub
-in this mode. Inspect the workflow summary and `ai-corpus-update-<repository>`
-artifacts before rerunning with `apply: true`. Start with one repository, check
-its App PR and its normal checks, and then widen the selection. Stop future
-writes by turning off `apply` (or opting out per repository); revert a merged
-update through a reviewed PR.
+Call it from a trusted release workflow with `contents: read`, and pass only
+`AUTOMATION_APP_PRIVATE_KEY: ${{ secrets.AUTOMATION_APP_PRIVATE_KEY }}` under
+`secrets` (not `secrets: inherit`). Supply `ai-version` (without `v`) and
+`ai-sha` (full commit SHA). The optional `cli-version` overrides the exact
+tool version, and `runs-on` defaults to `ubuntu-latest`. For a canary, set
+`repositories` to a comma-separated list such as `Workflows` and leave `apply`
+unset. The controller reads consumer state and prepares a diff in a disposable
+checkout; it does not write to GitHub in this mode. Inspect the workflow
+summary and `ai-corpus-update-<repository>` artifacts before rerunning with
+`apply: true`. Start with one repository, check its App PR and its normal
+checks, and then widen the selection. Stop future writes by turning off `apply`
+(or opting out per repository); revert a merged update through a reviewed PR.
 
 The caller must configure the `ai-corpus-updates` environment for trusted release
 refs, `vars.CRATIS_AUTOMATION_APP_ID` and `secrets.AUTOMATION_APP_PRIVATE_KEY`.
