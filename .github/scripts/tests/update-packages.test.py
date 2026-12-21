@@ -826,6 +826,13 @@ class UpdatePackagesTests(unittest.TestCase):
             # Input properties are more deeply indented; use the next top-level input.
             block = re.split(r"\n      [a-z]", inputs.split(f"      {name}:\n", 1)[1])[0]
             self.assertIn(f"default: {default}", block)
+        nuget_default = yaml.safe_load(SOURCE)[True]["workflow_call"]["inputs"]["nuget-package-exclusions"]["default"]
+        # Roslyn packages pin each other at exact versions: holding only part of the family fails restore.
+        roslyn_family = {"microsoft.codeanalysis.csharp", "microsoft.codeanalysis.csharp.workspaces",
+                         "microsoft.codeanalysis.csharp.codestyle", "microsoft.codeanalysis.common",
+                         "microsoft.codeanalysis.workspaces.common", "microsoft.codeanalysis.workspaces.msbuild"}
+        # Runtime matching trims whitespace and ignores case.
+        self.assertLessEqual(roslyn_family, {token.strip().lower() for token in nuget_default.split(",")})
         self.assertIn("runs-on: ${{ inputs.runs-on }}", SOURCE)
         self.assertIn("token: ${{ github.token }}", STEPS["Checkout repository"])
         self.assertIn("token: ${{ steps.app-token.outputs.token || secrets.PAT_WORKFLOWS || github.token }}",
