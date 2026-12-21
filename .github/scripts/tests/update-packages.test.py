@@ -828,10 +828,11 @@ class UpdatePackagesTests(unittest.TestCase):
             self.assertIn(f"default: {default}", block)
         nuget_default = yaml.safe_load(SOURCE)[True]["workflow_call"]["inputs"]["nuget-package-exclusions"]["default"]
         # Roslyn packages pin each other at exact versions: holding only part of the family fails restore.
-        roslyn_family = {"Microsoft.CodeAnalysis.CSharp", "Microsoft.CodeAnalysis.CSharp.Workspaces",
-                         "Microsoft.CodeAnalysis.CSharp.CodeStyle", "Microsoft.CodeAnalysis.Common",
-                         "Microsoft.CodeAnalysis.Workspaces.Common", "Microsoft.CodeAnalysis.Workspaces.MSBuild"}
-        self.assertLessEqual(roslyn_family, set(nuget_default.split(",")))
+        roslyn_family = {"microsoft.codeanalysis.csharp", "microsoft.codeanalysis.csharp.workspaces",
+                         "microsoft.codeanalysis.csharp.codestyle", "microsoft.codeanalysis.common",
+                         "microsoft.codeanalysis.workspaces.common", "microsoft.codeanalysis.workspaces.msbuild"}
+        # Runtime matching trims whitespace and ignores case.
+        self.assertLessEqual(roslyn_family, {token.strip().lower() for token in nuget_default.split(",")})
         self.assertIn("runs-on: ${{ inputs.runs-on }}", SOURCE)
         self.assertIn("token: ${{ github.token }}", STEPS["Checkout repository"])
         self.assertIn("token: ${{ steps.app-token.outputs.token || secrets.PAT_WORKFLOWS || github.token }}",
