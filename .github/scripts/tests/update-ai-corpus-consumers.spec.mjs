@@ -2,10 +2,11 @@
 // Licensed under the MIT license. See LICENSE file in the project root for full license information.
 
 import assert from 'node:assert/strict';
-import { execFileSync } from 'node:child_process';
+import { execFileSync, spawnSync } from 'node:child_process';
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { delimiter, join } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import test from 'node:test';
 import { discover, gitClient, githubApi, planUpdate, renderBody, summarize, supersededManualPrs, updateConsumer } from '../update-ai-corpus-consumers.mjs';
 
@@ -32,7 +33,7 @@ const pull = { number: 21 };
 function discoveryApi() {
     return githubApi((program, args) => {
         assert.equal(program, 'gh');
-        assert.deepEqual(args, ['api', '--paginate', '--slurp', 'orgs/Cratis/repos?per_page=100&type=all']);
+        assert.deepEqual(args, ['api', '--paginate', '--slurp', 'orgs/Cratis/repos?per_page=100&type=public']);
         return { status: 0, stdout: JSON.stringify(fixture.pages) };
     });
 }
@@ -55,6 +56,82 @@ test('discovers a vendored consumer on a later page, excludes other repos, and r
     });
     assert.deepEqual(await discover(discoveryApi().repos(), readFixture, ['Train']), { matrix: [result.matrix[1]], skipped: [] });
 });
+
+const publicRepo = { name: 'PublicConsumer', default_branch: 'main', visibility: 'public', private: false };
+const privateRepo = { name: 'PrivateConsumer', default_branch: 'next', visibility: 'private', private: true };
+const unverifiedRepos = [privateRepo,
+    { ...publicRepo, name: 'InternalConsumer', visibility: 'internal' },
+    { ...publicRepo, name: 'MissingVisibility', visibility: undefined },
+    { ...publicRepo, name: 'MissingPrivateFlag', private: undefined },
+    { ...publicRepo, name: 'ConflictingVisibility', private: true },
+];
+
+function discoveryRun(t, listing, type) {
+    const root = mkdtempSync(join(tmpdir(), 'workflows-corpus-discovery-'));
+    t.after(() => rmSync(root, { recursive: true, force: true }));
+    const report = join(root, 'discovery.json');
+    const requests = join(root, 'requests');
+    writeFileSync(requests, '');
+    const script = fileURLToPath(new URL('../update-ai-corpus-consumers.mjs', import.meta.url));
+    writeFileSync(join(root, 'gh'), `#!/usr/bin/env node\n` + `
+        const assert = require('node:assert/strict');
+        const args = process.argv.slice(2);
+        if (args.includes('--paginate')) {
+            assert.deepEqual(args, ['api', '--paginate', '--slurp', 'orgs/Cratis/repos?per_page=100&type=${type}']);
+            console.log(JSON.stringify([${JSON.stringify(listing)}]));
+        } else {
+            const repo = /^repos\\/Cratis\\/([^/]+)\\/contents\\//.exec(args[1])[1];
+            require('node:fs').appendFileSync(${JSON.stringify(requests)}, repo + '\\n');
+            console.log(JSON.stringify({ type: 'file', encoding: 'base64', content: 'e30=' }));
+        }
+    `, { mode: 0o700 });
+    function run(operation, settings, output) {
+        const input = join(root, `${operation}-input.json`);
+        writeFileSync(input, JSON.stringify(settings));
+        return spawnSync(process.execPath, [script, operation, '--json-in', input, '--json-out', output], {
+            encoding: 'utf8', env: { ...process.env, PATH: `${root}${delimiter}${process.env.PATH}` },
+        });
+    }
+    return settings => {
+        const discovery = run('discover', settings, report);
+        assert.equal(discovery.status, 0, discovery.stderr);
+        const contents = readFileSync(report, 'utf8');
+        const { matrix } = JSON.parse(contents);
+        const directory = join(root, 'results');
+        mkdirSync(directory);
+        const artifacts = matrix.map(({ repo }) => `ai-corpus-update-${repo}`);
+        for (const [index, name] of artifacts.entries()) {
+            mkdirSync(join(directory, name));
+            writeFileSync(join(directory, name, 'result.json'), JSON.stringify({ repo: matrix[index].repo, action: 'noop' }));
+        }
+        const summaryPath = join(root, 'summary.json');
+        const summary = run('summarize', { discovery: report, directory }, summaryPath);
+        return { matrix, artifacts, contents, summary: summary.status, output: readFileSync(summaryPath, 'utf8'),
+            logs: discovery.stdout + discovery.stderr + summary.stdout + summary.stderr,
+            readRepos: [...new Set(readFileSync(requests, 'utf8').split('\n').filter(Boolean))] };
+    };
+}
+
+for (const { label, listing, type, settings, expected, summary } of [
+    { label: 'protects the default even if the listing contains non-public records', listing: [publicRepo, ...unverifiedRepos],
+        type: 'public', settings: {}, expected: [publicRepo], summary: 0 },
+    { label: 'refuses an explicit private name absent from the public listing', listing: [publicRepo],
+        type: 'public', settings: { only: [privateRepo.name], includePrivate: false }, expected: [], summary: 1 },
+    { label: 'includes private consumers only on opt-in', listing: [publicRepo, privateRepo],
+        type: 'all', settings: { includePrivate: true }, expected: [publicRepo, privateRepo], summary: 0 },
+]) {
+    test(`discovery ${label}`, t => {
+        const result = discoveryRun(t, listing, type)(settings);
+        assert.deepEqual(result.matrix.map(row => row.repo), expected.map(repo => repo.name));
+        assert.deepEqual(result.artifacts, expected.map(repo => `ai-corpus-update-${repo.name}`));
+        assert.deepEqual(result.readRepos, expected.map(repo => repo.name));
+        assert.equal(result.summary, summary);
+        if (summary === 1) assert.match(JSON.parse(result.output).markdown, /not verified as public: 1\b/);
+        for (const { name } of unverifiedRepos.filter(repo => !expected.includes(repo))) {
+            assert.ok(![result.contents, result.output, result.logs].some(text => text.includes(name)));
+        }
+    });
+}
 
 test('plans comment-only train delivery and keeps an update waiting if no train is open', () => {
     const state = { ...common, delivery: 'release-candidate' };
@@ -525,6 +602,8 @@ test('workflow pins source and actions, defaults to dry run, and scopes write ac
     assert.match(workflow, /git -C ai-source status --porcelain .*--ignored/);
     assert.match(workflow, /\[\[ "\$actual" != "\$\{AI_SHA,,\}" \|\| -n "\$status" \]\]/);
     assert.match(workflow, /apply:\s+description: [^\n]+\s+type: boolean\s+default: false/);
+    assert.match(workflow, /include-private:\s+description: [^\n]+\s+type: boolean\s+default: false/);
+    assert.match(workflow, /INCLUDE_PRIVATE: \$\{\{ inputs\.include-private \}\}/);
     assert.match(workflow, /close-superseded:\s+description: [^\n]+\s+type: boolean\s+default: false/);
     for (const scope of ['contents', 'pull-requests']) {
         assert.match(workflow, new RegExp(`permission-${scope}: \\$\\{\\{ inputs\\.apply && 'write' \\|\\| 'read' \\}\\}`));
