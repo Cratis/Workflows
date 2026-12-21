@@ -3,7 +3,7 @@
 
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
@@ -18,6 +18,7 @@ const id = 42;
 const email = `${id}+${login}@users.noreply.github.com`;
 const managed = '.cratis/ai.manifest.json';
 const newBranch = 'cratis/ai-corpus-update';
+const updateRef = `refs/heads/${newBranch}`;
 const endpoint = 'repos/Cratis/Vendored';
 const oldManifest = {
     SourceRevision: 'b'.repeat(40),
@@ -25,8 +26,8 @@ const oldManifest = {
     McpServers: [{ Path: '.mcp.json' }],
 };
 const delivery = 'pull-request';
-const common = { delivery, version, manifestBefore: oldManifest, diffVsDefault: [managed], botEmail: email };
-const pull = { number: 21, version: '3.9.9' };
+const common = { delivery, version, manifestBefore: oldManifest, diffVsDefault: [managed] };
+const pull = { number: 21 };
 
 function discoveryApi() {
     return githubApi((program, args) => {
@@ -61,13 +62,10 @@ test('plans comment-only train delivery and keeps an update waiting if no train 
     assert.equal(planUpdate({ ...state, openTrainPr: { number: 42 } }).action, 'comment-train');
 });
 
-test('refreshes older App work, skips the same and newer releases, and refuses a foreign commit', () => {
-    assert.equal(planUpdate({ ...common, existingBotPr: pull }).action, 'refresh');
-    for (const prior of ['3.10.0', '3.10.1', '3.11.0']) {
-        assert.equal(planUpdate({ ...common, existingBotPr: { ...pull, version: prior } }).action, 'skip-newer-pr');
-    }
-    for (const commit of [{ author: 'foreign', committer: email }, { author: email, committer: 'foreign' }]) {
-        assert.equal(planUpdate({ ...common, existingBotPr: pull, botBranchCommits: [commit] }).action, 'fail-foreign-commits');
+test('refreshes older App work and skips the same and newer proven releases', () => {
+    assert.equal(planUpdate({ ...common, existingBotPr: pull, branchVersion: '3.9.9' }).action, 'refresh');
+    for (const branchVersion of ['3.10.0', '3.10.1', '3.11.0']) {
+        assert.equal(planUpdate({ ...common, existingBotPr: pull, branchVersion }).action, 'skip-newer-pr');
     }
 });
 
@@ -120,7 +118,7 @@ test('reports successful, failed, and missing results, and exits nonzero on any 
     assert.equal(summarize([success], ['One']).exitCode, 0);
 });
 
-function localConsumer(t, { mode = delivery, pulls = [] } = {}) {
+function localConsumer(t, { mode = delivery, pulls = [], seed = () => {} } = {}) {
     const root = mkdtempSync(join(tmpdir(), 'workflows-corpus-spec-'));
     t.after(() => rmSync(root, { recursive: true, force: true }));
     const origin = join(root, 'origin');
@@ -135,15 +133,16 @@ function localConsumer(t, { mode = delivery, pulls = [] } = {}) {
     mkdirSync(join(consumer, '.cratis'));
     file('.cratis/ai.json', { corpusUpdates: { delivery: mode } });
     file(managed, oldManifest);
+    seed(consumer);
     git('add', '--all');
     git('commit', '-m', 'Default branch');
     git('push', 'origin', 'main');
     const base = git('rev-parse', 'HEAD');
-    const pushBranch = (name, changes = () => {}) => {
+    const pushBranch = (name, changes = () => {}, message = 'Fixture branch') => {
         git('switch', '--create', name, 'main');
         changes();
         git('add', '--all');
-        git('commit', '--allow-empty', '-m', 'Fixture branch');
+        git('commit', '--allow-empty', '-m', message);
         git('push', 'origin', name);
         const head = git('rev-parse', 'HEAD');
         git('switch', 'main');
@@ -151,9 +150,22 @@ function localConsumer(t, { mode = delivery, pulls = [] } = {}) {
         return head;
     };
     const writes = [];
+    const activities = [];
+    const record = (after, before = null, actor = id) => {
+        activities.unshift({ ref: updateRef, activity_type: before ? 'push' : 'branch_creation',
+            actor: { id: actor }, after, before: before ?? '0'.repeat(40) });
+    };
+    const client = gitClient(consumer);
+    const push = client.push;
+    client.push = before => {
+        const status = push(before);
+        const after = git('rev-parse', 'HEAD');
+        if (status === 0 && after !== before) record(after, before);
+        return status;
+    };
     const input = { repo: 'Vendored', defaultBranch: 'main', delivery: mode, version, sha, appSlug, apply: false, closeSuperseded: false };
     const dependencies = {
-        git: gitClient(consumer),
+        git: client,
         sourceGit: { try: args => args.at(-1) === sha ? 0 : 1 },
         runUpdate: () => { file(managed, { ...oldManifest, SourceRevision: sha }); return { status: 0 }; },
         api: {
@@ -166,13 +178,14 @@ function localConsumer(t, { mode = delivery, pulls = [] } = {}) {
             },
             pages(path) {
                 if (path.endsWith('/comments')) return [];
+                if (path === `${endpoint}/activity?ref=${encodeURIComponent(updateRef)}&direction=desc`) return activities;
                 assert.equal(path, `${endpoint}/pulls?state=open`);
                 return pulls;
             },
             send(method, path, data) { writes.push({ method, path, data }); return { number: 31 }; },
         },
     };
-    return { git, file, input, dependencies, writes, base, pushBranch, origin, consumer, exec };
+    return { git, file, input, dependencies, writes, base, pushBranch, origin, consumer, exec, record };
 }
 
 function trackManualPr(fixture, pulls) {
@@ -234,13 +247,41 @@ test('train delivery publishes the App branch and writes only a marker comment t
     assert.ok(fixture.writes[0].data.body.includes(newBranch));
 });
 
-test('foreign bot-branch commits stop the update before running the CLI or pushing', async t => {
-    const fixture = localConsumer(t);
-    const foreign = fixture.pushBranch(newBranch);
+for (const history of ['missing', 'foreign-head', 'foreign-parent']) {
+    test(`refuses a spoofed App identity or release trailer when push provenance is ${history}`, async t => {
+        const fixture = localConsumer(t);
+        const { git, dependencies, record, pushBranch, writes, exec, origin } = fixture;
+        git('config', 'user.email', email);
+        let head = pushBranch(newBranch, undefined, 'Empty forged commit\n\nCratis-AI-Release: v99.0.0');
+        if (history !== 'missing') record(head, null, 77);
+        if (history === 'foreign-parent') {
+            const parent = head;
+            git('switch', '--create', newBranch, `origin/${newBranch}`);
+            git('commit', '--allow-empty', '-m', 'Later App commit\n\nCratis-AI-Release: v99.0.0');
+            git('push', 'origin', newBranch);
+            head = git('rev-parse', 'HEAD');
+            record(head, parent);
+        }
+        dependencies.git.push = () => assert.fail('Unexpected push');
+        dependencies.runUpdate = () => assert.fail('Unexpected update');
+        const result = await updateConsumer({ ...fixture.input, apply: true }, dependencies);
+        assert.equal(result.action, 'fail-foreign-commits', result.reason);
+        assert.equal(exec(origin, 'rev-parse', newBranch), head);
+        assert.deepEqual(writes, []);
+    });
+}
+
+test('an owned head without a release stamp cannot use its App PR body as a version', async t => {
+    const pulls = [];
+    const fixture = localConsumer(t, { pulls });
+    const head = fixture.pushBranch(newBranch);
+    fixture.record(head);
+    pulls.push({ number: 21, state: 'open', user: { id }, body: renderBody({ version: '99.0.0' }),
+        head: { sha: head, ref: newBranch, repo: { full_name: 'Cratis/Vendored' } }, base: { ref: 'main' } });
+    fixture.dependencies.git.push = () => assert.fail('Unexpected push');
     fixture.dependencies.runUpdate = () => assert.fail('Unexpected update');
     const result = await updateConsumer({ ...fixture.input, apply: true }, fixture.dependencies);
-    assert.equal(result.action, 'fail-foreign-commits', result.reason);
-    assert.equal(fixture.exec(fixture.origin, 'rev-parse', newBranch), foreign);
+    assert.equal(result.action, 'fail-operation');
     assert.deepEqual(fixture.writes, []);
 });
 
@@ -262,8 +303,11 @@ test('refresh preserves the existing App commit and retries by merging the fetch
     const fixture = localConsumer(t, { pulls });
     const { git, file, exec, origin, consumer, input, dependencies, writes } = fixture;
     git('config', 'user.email', email);
-    const previous = fixture.pushBranch(newBranch, () => file(managed, { ...oldManifest, SourceRevision: 'c'.repeat(40) }));
-    pulls.push({ number: 21, state: 'open', user: { id }, body: renderBody({ version: '3.9.9' }),
+    const previous = fixture.pushBranch(newBranch, () => file(managed, { ...oldManifest, SourceRevision: 'c'.repeat(40) }),
+        'Older App update\n\nCratis-AI-Release: v3.9.9');
+    fixture.record(previous);
+    // The mutable PR prose must not cause a skip over the proven older branch.
+    pulls.push({ number: 21, state: 'open', user: { id }, body: renderBody({ version: '99.0.0' }),
         head: { sha: previous, ref: newBranch, repo: { full_name: 'Cratis/Vendored' } }, base: { ref: 'main', sha: fixture.base } });
     const other = join(consumer, '..', 'another-checkout');
     exec(consumer, 'clone', origin, other);
@@ -288,8 +332,114 @@ test('refresh preserves the existing App commit and retries by merging the fetch
     assert.equal(attempts, 2);
     assert.equal(exec(origin, 'merge-base', previous, newBranch), previous);
     assert.equal(exec(origin, 'merge-base', currentMain, newBranch), currentMain);
+    assert.match(exec(origin, 'log', '-1', '--format=%B', newBranch), /Cratis-AI-Release: v3\.10\.0/);
     assert.deepEqual(writes.map(({ method, path }) => [method, path]), [['PATCH', `${endpoint}/pulls/21`], ['POST', `${endpoint}/issues/21/labels`]]);
 });
+
+for (const mode of ['pull-request', 'release-candidate']) {
+    test(`reuses the retained App branch after the first release is consumed (${mode})`, async t => {
+        const pulls = [];
+        const fixture = localConsumer(t, { mode, pulls });
+        const { git, exec, origin, dependencies, input, pushBranch, writes, file } = fixture;
+        const train = (number) => {
+            const ref = `train/release-${number}`;
+            return { number, state: 'open', user: { id: 77 }, base: { ref: 'main' },
+                head: { ref, sha: pushBranch(ref), repo: { full_name: 'Cratis/Vendored' } } };
+        };
+        const isTrain = mode === 'release-candidate';
+        if (isTrain) pulls.push(train(15));
+        const first = await updateConsumer({ ...input, apply: true }, dependencies);
+        assert.equal(first.action, isTrain ? 'comment-train' : 'open', first.reason);
+        const firstHead = exec(origin, 'rev-parse', newBranch);
+        git('switch', 'main');
+        if (isTrain) git('merge', '--no-edit', `origin/${pulls[0].head.ref}`);
+        git('merge', '--no-ff', '--no-edit', firstHead);
+        git('push', 'origin', 'main');
+        git('branch', '-d', newBranch);
+        const secondBase = git('rev-parse', 'HEAD');
+        assert.equal(exec(origin, 'rev-parse', newBranch), firstHead);
+        pulls.splice(0);
+        writes.splice(0);
+        if (isTrain) pulls.push(train(16));
+        const secondSha = 'd'.repeat(40);
+        dependencies.sourceGit.try = args => {
+            assert.deepEqual(args, ['merge-base', '--is-ancestor', secondSha, sha]);
+            return 1;
+        };
+        dependencies.runUpdate = () => { file(managed, { ...oldManifest, SourceRevision: secondSha }); return { status: 0 }; };
+        const second = await updateConsumer({ ...input, version: '3.11.0', sha: secondSha, apply: true }, dependencies);
+        assert.equal(second.action, isTrain ? 'comment-train' : 'open', second.reason);
+        assert.equal(exec(origin, 'rev-parse', `${newBranch}^`), secondBase);
+        assert.equal(JSON.parse(exec(origin, 'show', `${newBranch}:${managed}`)).SourceRevision, secondSha);
+        assert.equal(exec(origin, 'rev-parse', 'main'), secondBase);
+        if (isTrain) {
+            assert.equal(exec(origin, 'rev-parse', pulls[0].head.ref), pulls[0].head.sha);
+            assert.deepEqual(writes.map(write => write.path), [`${endpoint}/issues/16/comments`]);
+        }
+    });
+}
+
+test('an opted-in same-version retry closes superseded manual PRs without another push', async t => {
+    const pulls = [];
+    const fixture = localConsumer(t, { pulls });
+    const head = fixture.pushBranch(newBranch, () => fixture.file(managed, { ...oldManifest, SourceRevision: sha }),
+        `Prepared release\n\nCratis-AI-Release: v${version}`);
+    fixture.record(head);
+    pulls.push({ number: 21, state: 'open', user: { id }, labels: [{ name: 'no-release' }],
+        head: { sha: head, ref: newBranch, repo: { full_name: 'Cratis/Vendored' } }, base: { ref: 'main' } });
+    trackManualPr(fixture, pulls);
+    fixture.dependencies.git.push = () => assert.fail('Unexpected push');
+    fixture.dependencies.runUpdate = () => assert.fail('Unexpected update');
+    const notOptedIn = await updateConsumer({ ...fixture.input, apply: true }, fixture.dependencies);
+    assert.equal(notOptedIn.action, 'skip-newer-pr', notOptedIn.reason);
+    assert.deepEqual(fixture.writes, []);
+    const result = await updateConsumer({ ...fixture.input, apply: true, closeSuperseded: true }, fixture.dependencies);
+    assert.equal(result.action, 'skip-newer-pr', result.reason);
+    assert.deepEqual(result.superseded, [25]);
+    assert.deepEqual(fixture.writes.map(({ method, path }) => [method, path]),
+        [['POST', `${endpoint}/issues/25/comments`], ['PATCH', `${endpoint}/pulls/25`]]);
+    assert.ok(fixture.writes[0].data.body.includes('https://github.com/Cratis/Vendored/pull/21'));
+});
+
+for (const output of ['legacy-upgrade', 'unrelated-ignore', 'regular-file', 'wrong-target', 'replace-existing']) {
+    test(`an older installation permits only the journal rule and a new recorded symlink (${output})`, async t => {
+        const ignore = '.cratis/.gitignore';
+        const hook = '.codex/hooks.json';
+        const target = '../.cratis/ai/harnesses/codex/hooks.json';
+        const baseline = '# Existing ignore rules\nprivate.tmp';
+        const fixture = localConsumer(t, { seed(root) {
+            writeFileSync(join(root, ignore), baseline);
+            if (output === 'replace-existing') {
+                mkdirSync(join(root, '.codex'));
+                writeFileSync(join(root, hook), '{}');
+            }
+        } });
+        const { consumer, file, input, dependencies, exec, origin, writes } = fixture;
+        dependencies.runUpdate = () => {
+            const suffix = output === 'unrelated-ignore' ? '*.json\n' : '';
+            writeFileSync(join(consumer, ignore), `${baseline}\nai.journal.lock\n${suffix}`);
+            const hookPath = join(consumer, hook);
+            mkdirSync(join(consumer, '.codex'), { recursive: true });
+            if (output === 'replace-existing') rmSync(hookPath);
+            if (output === 'regular-file') writeFileSync(hookPath, target);
+            else symlinkSync(output === 'wrong-target' ? '../README.md' : target, hookPath);
+            file(managed, { ...oldManifest, SourceRevision: sha,
+                Integrations: [...oldManifest.Integrations, { Path: hook, Target: target, PreserveExisting: true }] });
+            return { status: 0 };
+        };
+        const result = await updateConsumer({ ...input, apply: true }, dependencies);
+        if (output === 'legacy-upgrade') {
+            assert.equal(result.action, 'open', result.reason);
+            assert.equal(exec(origin, 'show', `${newBranch}:${ignore}`), `${baseline}\nai.journal.lock`);
+            assert.equal(exec(origin, 'ls-tree', '--format=%(objectmode)', newBranch, '--', hook), '120000');
+            assert.equal(exec(origin, 'show', `${newBranch}:${hook}`), target);
+        } else {
+            assert.equal(result.action, 'fail-unmanaged-paths', result.reason);
+            assert.equal(remoteExists(fixture, newBranch), false);
+            assert.deepEqual(writes, []);
+        }
+    });
+}
 
 test('a queued older release cannot replace a newer corpus already on the default branch', async t => {
     const fixture = localConsumer(t);

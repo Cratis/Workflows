@@ -480,14 +480,15 @@ Set `corpusUpdates.delivery` in the consumer's `.cratis/ai.json`:
 | `release-candidate` | Prepare the same App branch and comment on an open `train/*` PR for a maintainer to fold in. Without a train, report and wait. Never push into the train. |
 | `off` | Skip the repository. |
 
-The update refuses unmanaged changes and branches with foreign commits. It
-merges the default branch into the App branch instead of force-pushing, and
-reports update or merge conflicts without overriding them. Before switching a
-consumer to train delivery, close its existing App update PR. The dry run lists
-manual corpus PRs that contain only managed changes and whose corpus revision is
-an ancestor of the target. They are never adopted, and are only commented on and
-closed after a replacement is delivered and `close-superseded: true` is set.
-Their branches are not deleted.
+The update refuses unmanaged changes and requires GitHub repository activity to
+prove the App owns the update branch. It merges the default branch instead of
+force-pushing and reuses a retained App branch after its head is merged. If the
+activity history is missing or conflicts occur, it stops without overriding them.
+Before switching a consumer to train delivery, close its existing App update
+PR. The dry run lists manual corpus PRs that contain only managed changes and
+whose corpus revision is an ancestor of the target. They are never adopted and
+are only closed, with a comment, after a replacement is delivered and
+`close-superseded: true` is set. Their branches are not deleted.
 
 ---
 
