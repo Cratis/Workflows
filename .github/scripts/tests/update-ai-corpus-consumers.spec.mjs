@@ -62,9 +62,10 @@ test('plans comment-only train delivery and keeps an update waiting if no train 
     assert.equal(planUpdate({ ...state, openTrainPr: { number: 42 } }).action, 'comment-train');
 });
 
-test('refreshes older App work and skips the same and newer proven releases', () => {
+test('refreshes older App work, reconciles the same release, and skips newer proven releases', () => {
     assert.equal(planUpdate({ ...common, existingBotPr: pull, branchVersion: '3.9.9' }).action, 'refresh');
-    for (const branchVersion of ['3.10.0', '3.10.1', '3.11.0']) {
+    assert.equal(planUpdate({ ...common, existingBotPr: pull, branchVersion: version }).action, 'reconcile-pr');
+    for (const branchVersion of ['3.10.1', '3.11.0']) {
         assert.equal(planUpdate({ ...common, existingBotPr: pull, branchVersion }).action, 'skip-newer-pr');
     }
 });
@@ -386,19 +387,69 @@ test('an opted-in same-version retry closes superseded manual PRs without anothe
         `Prepared release\n\nCratis-AI-Release: v${version}`);
     fixture.record(head);
     pulls.push({ number: 21, state: 'open', user: { id }, labels: [{ name: 'no-release' }],
+        title: 'Update the Cratis AI corpus to v3.10.0', body: renderBody({ version }),
         head: { sha: head, ref: newBranch, repo: { full_name: 'Cratis/Vendored' } }, base: { ref: 'main' } });
     trackManualPr(fixture, pulls);
     fixture.dependencies.git.push = () => assert.fail('Unexpected push');
     fixture.dependencies.runUpdate = () => assert.fail('Unexpected update');
     const notOptedIn = await updateConsumer({ ...fixture.input, apply: true }, fixture.dependencies);
-    assert.equal(notOptedIn.action, 'skip-newer-pr', notOptedIn.reason);
+    assert.equal(notOptedIn.action, 'reconcile-pr', notOptedIn.reason);
     assert.deepEqual(fixture.writes, []);
     const result = await updateConsumer({ ...fixture.input, apply: true, closeSuperseded: true }, fixture.dependencies);
-    assert.equal(result.action, 'skip-newer-pr', result.reason);
+    assert.equal(result.action, 'reconcile-pr', result.reason);
     assert.deepEqual(result.superseded, [25]);
     assert.deepEqual(fixture.writes.map(({ method, path }) => [method, path]),
         [['POST', `${endpoint}/issues/25/comments`], ['PATCH', `${endpoint}/pulls/25`]]);
     assert.ok(fixture.writes[0].data.body.includes('https://github.com/Cratis/Vendored/pull/21'));
+});
+
+test('retry after a successful push and failed PR update repairs the release note before label and cleanup, without pushing', async t => {
+    const pulls = [];
+    const fixture = localConsumer(t, { pulls });
+    const { consumer, input, dependencies, file, pushBranch, record, exec, origin, writes } = fixture;
+    const previous = pushBranch(newBranch, () => file(managed, { ...oldManifest, SourceRevision: 'c'.repeat(40) }),
+        'Older App update\n\nCratis-AI-Release: v3.9.9');
+    record(previous);
+    const appPull = { number: 21, state: 'open', user: { id }, labels: [],
+        title: 'Update the Cratis AI corpus to v3.9.9', body: renderBody({ version: '3.9.9' }),
+        head: { sha: previous, ref: newBranch, repo: { full_name: 'Cratis/Vendored' } }, base: { ref: 'main' } };
+    pulls.push(appPull);
+    trackManualPr(fixture, pulls);
+    const runUpdate = dependencies.runUpdate;
+    dependencies.runUpdate = () => {
+        const hooks = join(consumer, '.cratis/ai/hooks');
+        mkdirSync(hooks, { recursive: true });
+        writeFileSync(join(hooks, 'update.sh'), '#!/bin/sh\n');
+        return runUpdate();
+    };
+    const send = dependencies.api.send;
+    dependencies.api.send = (method, path, data) => {
+        send(method, path, data);
+        throw new Error('Injected PR PATCH failure');
+    };
+    const apply = { ...input, apply: true, closeSuperseded: true };
+    const failed = await updateConsumer(apply, dependencies);
+    assert.equal(failed.action, 'fail-operation');
+    assert.deepEqual(writes.map(({ method, path }) => [method, path]), [['PATCH', `${endpoint}/pulls/21`]]);
+    const published = exec(origin, 'rev-parse', newBranch);
+    assert.notEqual(published, previous);
+
+    // On retry GitHub reports the new head, but the failed PATCH left the old prose.
+    appPull.head.sha = published;
+    writes.splice(0);
+    dependencies.api.send = send;
+    dependencies.git.push = () => assert.fail('Unexpected push on retry');
+    dependencies.runUpdate = () => assert.fail('Unexpected CLI update on retry');
+    const result = await updateConsumer(apply, dependencies);
+    assert.equal(result.action, 'reconcile-pr', result.reason);
+    assert.equal(exec(origin, 'rev-parse', newBranch), published);
+    assert.deepEqual(writes.map(({ method, path }) => [method, path]), [
+        ['PATCH', `${endpoint}/pulls/21`], ['POST', `${endpoint}/issues/21/labels`],
+        ['POST', `${endpoint}/issues/25/comments`], ['PATCH', `${endpoint}/pulls/25`],
+    ]);
+    assert.deepEqual(writes[0].data, {
+        title: 'Update the Cratis AI corpus to v3.10.0', body: renderBody({ version: '3.10.0', hooksChanged: true }),
+    });
 });
 
 for (const output of ['legacy-upgrade', 'unrelated-ignore', 'regular-file', 'wrong-target', 'replace-existing']) {

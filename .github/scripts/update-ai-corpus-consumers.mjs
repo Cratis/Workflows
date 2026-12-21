@@ -23,6 +23,7 @@ const repoPattern = /^[A-Za-z0-9_.-]{1,100}$/;
 const branchPattern = /^[A-Za-z0-9_][A-Za-z0-9_./-]*$/;
 const trainMarker = '<!-- cratis-ai-corpus-update -->';
 const releaseUrl = version => `https://github.com/Cratis/AI/releases/tag/v${version}`;
+const pullTitle = version => `${releaseTitle} to v${version}`;
 const prUrl = (repo, number) => `https://github.com/${owner}/${repo}/pull/${number}`;
 
 function deliveryOf(configuration) {
@@ -107,6 +108,7 @@ export function planUpdate(state) {
         return { action: 'fail-foreign-commits', reason: 'The update branch or pull request is not proven to be owned by the App' };
     }
     if (atLeast(branchVersion, version) && (existingBotPr || branchVersion !== version)) {
+        if (branchVersion === version && delivery === 'pull-request') return { action: 'reconcile-pr' };
         return { action: 'skip-newer-pr', reason: 'The App already prepared this release or a newer one' };
     }
     if (updateError) return { action: 'fail-update', reason: updateError };
@@ -296,7 +298,7 @@ function existingUpdate(pulls, repo, bot, botHead, defaultBranch) {
     if (!pull) return {};
     const valid = candidates.length === 1 && pull.user.id === bot.id && pull.head.sha === botHead && pull.base.ref === defaultBranch;
     if (!valid) return { foreignBranch: true };
-    return { existingBotPr: { number: pull.number, hasLabel: pull.labels?.some(label => label.name === 'no-release') } };
+    return { existingBotPr: { number: pull.number } };
 }
 
 function assertConfig(git, ref, delivery) {
@@ -422,7 +424,7 @@ async function manualCandidates({ api, pulls, endpoint, bot, git, sourceGit, sta
 }
 
 function publishPull(api, endpoint, { version, defaultBranch }, result, existingBotPr, bot) {
-    const title = `${releaseTitle} to v${version}`;
+    const title = pullTitle(version);
     if (existingBotPr) {
         const current = api.get(`${endpoint}/pulls/${existingBotPr.number}`);
         if (current.state !== 'open' || current.user.id !== bot.id || current.base.ref !== defaultBranch) {
@@ -483,7 +485,7 @@ function readCurrentAppPull({ api, endpoint, bot, snapshot, state, input }) {
     const current = api.get(`${endpoint}/pulls/${number}`);
     if (current.state !== 'open' || current.user.id !== bot.id || current.head.sha !== snapshot.botHead ||
         current.base.ref !== input.defaultBranch) throw new Error('The App pull request changed; rerun against the current pull request');
-    return number;
+    return current;
 }
 
 function ensureLabel({ api, endpoint }, number) {
@@ -495,23 +497,36 @@ function inspectManualPrs(context, base, replacement) {
     return manualCandidates({ ...context, base, sha: context.input.sha, replacement });
 }
 
+function corpusPullBody(version, paths) {
+    return renderBody({ version, hooksChanged: paths.some(path => path.startsWith('.cratis/ai/hooks/')) });
+}
+
+function reconcilePreparedPull(context, result) {
+    const { api, endpoint, git, input, snapshot } = context;
+    const current = readCurrentAppPull(context);
+    const { number } = current;
+    const title = pullTitle(input.version);
+    const paths = splitPaths(git.get([...diffPaths, snapshot.base, snapshot.botHead]));
+    result.body = corpusPullBody(input.version, paths);
+    if (current.title !== title || current.body !== result.body) {
+        api.send('PATCH', `${endpoint}/pulls/${number}`, { title, body: result.body });
+    }
+    if (!current.labels?.some(label => label.name === 'no-release')) ensureLabel(context, number);
+}
+
 async function reportPreparedRelease(context, result) {
     const { input, state, snapshot, git } = context;
-    const { existingBotPr } = state;
-    const exactReplacement = input.delivery === 'pull-request' && existingBotPr && state.branchVersion === input.version;
-    if (!input.apply || (exactReplacement && input.closeSuperseded)) {
+    const reconcile = input.apply && result.action === 'reconcile-pr';
+    let candidates;
+    if (!input.apply || (reconcile && input.closeSuperseded)) {
         state.manifestBefore = manifest(git, snapshot.base);
         state.manifestAfter = manifest(git, snapshot.botHead);
-        const candidates = await inspectManualPrs(context, snapshot.base, result.pr);
+        candidates = await inspectManualPrs(context, snapshot.base, result.pr);
         result.superseded = candidates.numbers;
-        if (input.apply) {
-            readCurrentAppPull(context);
-            if (!existingBotPr.hasLabel) ensureLabel(context, existingBotPr.number);
-            await candidates.close();
-        }
-    } else if (exactReplacement && !existingBotPr.hasLabel) {
-        // Repair a PR left without its label by an interrupted apply, not any newer PR.
-        ensureLabel(context, readCurrentAppPull(context));
+    }
+    if (reconcile) {
+        reconcilePreparedPull(context, result);
+        await candidates?.close();
     }
     return result;
 }
@@ -533,7 +548,7 @@ function prepareUpdate({ snapshot, bot, git, input, state }, runUpdate) {
 }
 
 function renderDiff({ git, state }, result, base) {
-    result.body = renderBody({ version: state.version, hooksChanged: state.diffVsDefault.some(path => path.startsWith('.cratis/ai/hooks/')) });
+    result.body = corpusPullBody(state.version, state.diffVsDefault);
     result.diffStat = git.get(['diff', '--cached', '--stat', base]).trim();
 }
 
@@ -569,7 +584,7 @@ async function applyUpdate(context, result, candidates) {
     const { api, endpoint, input, state, bot } = context;
     const { existingBotPr, openTrainPr } = state;
     if (result.action === 'close-noop') {
-        const number = readCurrentAppPull(context);
+        const { number } = readCurrentAppPull(context);
         api.send('POST', `${endpoint}/issues/${number}/comments`, { body: 'Closed because the update has no changes against the default branch.' });
         api.send('PATCH', `${endpoint}/pulls/${number}`, { state: 'closed' });
         return;
@@ -599,7 +614,9 @@ export async function updateConsumer(input, dependencies) {
         if (state.existingBotPr) result.pr = prUrl(input.repo, state.existingBotPr.number);
         const early = planUpdate(state);
         if (early.action.startsWith('fail')) return { ...result, ...early };
-        if (early.action === 'skip-newer-pr') return await reportPreparedRelease(context, { ...result, ...early });
+        if (early.action === 'skip-newer-pr' || early.action === 'reconcile-pr') {
+            return await reportPreparedRelease(context, { ...result, ...early });
+        }
         if (defaultHasNewerSource(context, snapshot.base)) {
             return { ...result, action: 'noop', reason: 'The default branch already contains a newer corpus revision' };
         }
