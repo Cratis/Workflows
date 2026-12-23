@@ -207,11 +207,14 @@ or start background writers.
   default branch, with only the optional caller-selected label. The body is a
   user-facing `## Changed` release note, not an internal validation narrative.
 - **At most one open package-update PR.** Before reserving a branch, the workflow lists
-  the caller's open PRs and considers only its own: head branch in the caller
+  the caller's open PRs and considers only its own: opened by the account it publishes
+  as (the automation App or the PAT's owner), head branch in the caller
   repository (never a fork) named `automation/package-update-<run>-<attempt>`, the
   same base, and a head that is a single `chore: update packages` commit by
   `github-actions[bot]` whose parent is on the base. Any other PR, including one of
   its PRs a person has pushed to, is never compared, closed or deleted.
+  After a change of App or PAT owner, close PRs opened by the previous account by hand;
+  a notice names each one.
   - If one of those PRs carries a byte-identical update diff (`git diff --binary
     --full-index` against its own parent), no branch or PR is created and a notice
     names that PR. The newest such PR is kept, and every other workflow-owned
@@ -219,7 +222,8 @@ or start background writers.
   - Otherwise the new PR is created as above, and only after its readback succeeds
     are the older ones superseded.
   - Superseding a PR means commenting with a link to the kept PR, closing it, and
-    deleting its branch when that branch still points at the inspected commit
+    deleting its branch only if that branch still points at the inspected commit, which
+    the remote itself checks, so a later push is kept and reported
     (GitHub's **Restore branch** on the closed PR undoes this). A PR whose state, head
     or base changed after the lookup is left open with a warning.
   - A failed or unexpected lookup fails the job before anything is published; a

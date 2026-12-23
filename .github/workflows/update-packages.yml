@@ -2208,6 +2208,7 @@ jobs:
         shell: bash
         env:
           GH_TOKEN: ${{ steps.app-token.outputs.token || secrets.PAT_WORKFLOWS || github.token }}
+          APP_SLUG: ${{ steps.app-token.outputs.app-slug }}
           CALLER_REPOSITORY: ${{ github.repository }}
           BASE_BRANCH: ${{ needs.update.outputs.base_branch }}
           EXPECTED_BASE: ${{ needs.update.outputs.base }}
@@ -2250,13 +2251,26 @@ jobs:
           trap 'status=$?; if [ "$status" -ne 0 ] && [ -n "$note" ]; then printf "::error::%s\n" "$note" >&2; fi' EXIT
 
           # Earlier runs' open PRs: only this workflow's own are ever compared,
-          # closed or have their branch deleted. Ours means: head branch in this
-          # repository (never a fork) named like a run-owned branch, this base,
-          # and a head that is one workflow-authored update commit whose parent is
-          # on the base. Anything else (including a bot PR a person pushed to) is
-          # left untouched. A failed or unexpected lookup fails the job: an
-          # unknown is never read as "none open".
+          # closed or have their branch deleted. Ours means: opened by the account
+          # this job publishes as (GitHub's own record, unlike a branch name or
+          # commit author), head branch in this repository (never a fork) named
+          # like a run-owned branch, this base, and a head that is one
+          # workflow-authored update commit whose parent is on the base. The run id
+          # in the branch name is not looked up: the organization keeps runs for
+          # one day, so an earlier weekly run no longer exists. Anything else
+          # (including a bot PR a person pushed to) is left untouched. A failed or
+          # unexpected lookup fails the job: an unknown is never read as "none open".
           note="Looking up open package-update PRs in $CALLER_REPOSITORY failed; nothing was published or closed."
+          # An App installation token cannot read /user; its PRs are opened by SLUG[bot].
+          if [ -n "$APP_SLUG" ]; then
+            publisher="${APP_SLUG}[bot]"
+          else
+            publisher=$(gh api user --jq .login)
+          fi
+          if [[ ! "$publisher" =~ ^[a-zA-Z0-9][a-zA-Z0-9_-]*(\[bot\])?$ || "$publisher" = null ]]; then
+            echo "Unexpected publishing account" >&2
+            exit 1
+          fi
           bot_identity=$'github-actions[bot]\tgithub-actions[bot]@users.noreply.github.com'
           bot_identity="$bot_identity"$'\t'"$bot_identity"$'\tchore: update packages'
           # Prints "foreign" or "ours <parent>"; returns nonzero only on errors.
@@ -2280,7 +2294,7 @@ jobs:
           }
           candidate_diff=$(diff_hash "$EXPECTED_BASE" "$CANDIDATE_COMMIT")
           open_prs=$(gh api --paginate "repos/$CALLER_REPOSITORY/pulls?state=open&per_page=100" \
-            --jq '.[] | [.number, .html_url, .head.ref, .head.sha, (.head.repo.full_name // "-"), .base.ref] | @tsv')
+            --jq '.[] | [.number, .html_url, .head.ref, .head.sha, (.head.repo.full_name // "-"), .base.ref, (.user.login // "-")] | @tsv')
           owned=()
           keep_number=''
           keep_url=''
@@ -2288,13 +2302,17 @@ jobs:
           keep_sha=''
           listed=0
           # Read on fd 3 so no command in the loop can consume the listing.
-          while IFS=$'\t' read -r -u 3 number url head_ref head_sha head_repo base_ref; do
-            if [ -z "$number$url$head_ref$head_sha$head_repo$base_ref" ]; then continue; fi
+          while IFS=$'\t' read -r -u 3 number url head_ref head_sha head_repo base_ref opener; do
+            if [ -z "$number$url$head_ref$head_sha$head_repo$base_ref$opener" ]; then continue; fi
             [[ "$number" =~ ^[1-9][0-9]*$ && "$head_sha" =~ ^[0-9a-f]{40}$ ]]
             [[ "$url" == "https://github.com/$CALLER_REPOSITORY/pull/$number" ]]
             listed=$((listed + 1))
             if [[ "$head_repo" != "$CALLER_REPOSITORY" || "$base_ref" != "$BASE_BRANCH" ||
                   ! "$head_ref" =~ ^automation/package-update-[0-9]+-[0-9]+$ ]]; then
+              continue
+            fi
+            if [ "$opener" != "$publisher" ]; then
+              echo "::notice::Leaving $url unchanged: it was opened by $opener, not by $publisher, which publishes these updates. Close it by hand if it is obsolete."
               continue
             fi
             git fetch --quiet --no-tags origin "refs/heads/$head_ref"
@@ -2350,14 +2368,13 @@ jobs:
                 -f "body=Superseded by $keep_url, which carries the current package updates." --jq .id
               state=$(gh api --method PATCH "repos/$CALLER_REPOSITORY/pulls/$number" -f state=closed --jq .state)
               test "$state" = closed
-              # Neither the REST ref API nor GraphQL deleteRef accepts an expected
-              # SHA, so check-then-delete is the tightest form available: the read
-              # runs immediately before the delete. A push to this closed PR's
-              # branch in the gap between the two would be deleted with it.
-              remote_head=$(git ls-remote origin "refs/heads/$head_ref")
-              if [ "$remote_head" = "$head_sha"$'\t'"refs/heads/$head_ref" ]; then
-                gh api --method DELETE "repos/$CALLER_REPOSITORY/git/refs/heads/$head_ref"
-              else
+              # The lease makes the remote refuse the delete unless the branch still
+              # points at the inspected commit, so a later push is never lost.
+              # (The REST ref API and GraphQL deleteRef accept no expected SHA.)
+              if ! git push "--force-with-lease=refs/heads/$head_ref:$head_sha" origin ":refs/heads/$head_ref"; then
+                remote_head=$(git ls-remote origin "refs/heads/$head_ref")
+                # Still there unchanged: the delete itself failed, so fail the job.
+                test "$remote_head" != "$head_sha"$'\t'"refs/heads/$head_ref"
                 echo "::warning::Closed $url but kept branch $head_ref: it no longer points at the inspected update commit."
               fi
               echo "Closed $url as superseded by $keep_url."

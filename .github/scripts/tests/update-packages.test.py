@@ -73,7 +73,20 @@ if name == "git":
     forbidden = {"reset", "--amend", "--force", "--force-with-lease", "-f"}
     forbidden.update({"rebase", "pull"})
     assert not forbidden.intersection(args), args
-    if args[0] == "push":
+    if args[0] == "push" and len(args) == 4:
+        # The only leased push: delete one superseded branch at its inspected commit.
+        lease, ref = args[1], args[3].removeprefix(":")
+        assert args[2] == "origin" and args[3].startswith(":refs/heads/automation/package-update-"), args
+        assert ref != "refs/heads/automation/package-update-123-1", args
+        sha = lease.removeprefix(f"--force-with-lease={ref}:")
+        assert len(sha) == 40 and set(sha) <= set("0123456789abcdef"), args
+        if os.environ.get("FAIL_DELETE") == "1":
+            sys.exit(34)
+        if os.environ.get("MOVE_BEFORE_DELETE"):
+            # Someone pushes to the closed PR's branch just before the delete reaches the remote.
+            subprocess.run([os.environ["REAL_GIT"], "--git-dir", os.environ["REMOTE"],
+                            "update-ref", ref, os.environ["MOVE_BEFORE_DELETE"]], check=True)
+    elif args[0] == "push":
         assert len(args) == 3 and args[1] == "origin", args
         if os.environ.get("PUBLICATION_MODE") == "direct":
             assert args[2] == f"{os.environ['CANDIDATE_COMMIT']}:refs/heads/main", args
@@ -114,9 +127,15 @@ if name == "gh":
             assert args == ["api", args[1], "--jq", ".object.sha"], args
             print(subprocess.check_output([*remote_git, "rev-parse", "refs/heads/main"], text=True).strip())
             sys.exit(0)
+        if args[1] == "user":
+            assert args == ["api", "user", "--jq", ".login"], args
+            if os.environ.get("FAIL_USER") == "1":
+                sys.exit(35)
+            print(os.environ.get("TOKEN_LOGIN", "update-bot"))
+            sys.exit(0)
         if args[1] == "--paginate":
             assert args == ["api", "--paginate", "repos/Cratis/Fixture/pulls?state=open&per_page=100", "--jq",
-                            '.[] | [.number, .html_url, .head.ref, .head.sha, (.head.repo.full_name // "-"), .base.ref] | @tsv'], args
+                            '.[] | [.number, .html_url, .head.ref, .head.sha, (.head.repo.full_name // "-"), .base.ref, (.user.login // "-")] | @tsv'], args
             if os.environ.get("FAIL_PR_LIST") == "1":
                 print("HTTP 502: Bad Gateway", file=sys.stderr)
                 sys.exit(30)
@@ -124,7 +143,7 @@ if name == "gh":
                 if pr["number"] not in closed_numbers:
                     print("\t".join([str(pr["number"]), pr.get("url", "https://github.com/Cratis/Fixture/pull/%d" % pr["number"]),
                                      pr["head_ref"], pr["head_sha"], pr.get("head_repo", "Cratis/Fixture"),
-                                     pr.get("base_ref", "main")]))
+                                     pr.get("base_ref", "main"), pr.get("opener", "update-bot")]))
             if os.environ.get("FAIL_AFTER_PR_LIST_OUTPUT") == "1":
                 sys.exit(31)
             sys.exit(0)
@@ -153,14 +172,6 @@ if name == "gh":
             with closed.open("a") as record:
                 record.write(json.dumps({"number": number}) + "\n")
             print("closed")
-            sys.exit(0)
-        if args[1:3] == ["--method", "DELETE"]:
-            prefix = "repos/Cratis/Fixture/git/refs/heads/"
-            assert len(args) == 4 and args[3].startswith(prefix + "automation/package-update-"), args
-            assert args[3] != prefix + "automation/package-update-123-1", args
-            if os.environ.get("FAIL_DELETE") == "1":
-                sys.exit(34)
-            subprocess.run([*remote_git, "update-ref", "-d", "refs/heads/" + args[3][len(prefix):]], check=True)
             sys.exit(0)
         if args[1:3] == ["--method", "POST"]:
             assert args == ["api", "--method", "POST", "repos/Cratis/Fixture/git/refs",
@@ -666,7 +677,7 @@ class UpdatePackagesTests(unittest.TestCase):
             "REAL_GIT": REAL_GIT, "COMMAND_LOG": str(self.log), "PR_CREATED": str(self.pr),
             "REMOTE": str(self.remote), "GH_TOKEN": "offline-placeholder",
             "CALLER_REPOSITORY": "Cratis/Fixture", "PUBLICATION_MODE": "pull-request", "PR_LABEL": "",
-            "GITHUB_RUN_ID": "123", "GITHUB_RUN_ATTEMPT": "1", "NPM_PACKAGE_EXCLUSIONS": "typescript",
+            "APP_SLUG": "", "GITHUB_RUN_ID": "123", "GITHUB_RUN_ATTEMPT": "1", "NPM_PACKAGE_EXCLUSIONS": "typescript",
             "NUGET_PACKAGE_EXCLUSIONS": "", "RUNNER_TEMP": str(self.root),
             "DOTNET_INVENTORY": '{"version":1,"projects":[]}',
             "OPEN_PRS": str(self.root / "open-prs.json"), "CLOSED_PRS": str(self.root / "closed-prs.jsonl"),
@@ -1910,9 +1921,10 @@ class UpdatePackagesTests(unittest.TestCase):
         return [json.loads(line)["number"] for line in path.read_text().splitlines()] if path.exists() else []
 
     def close_calls(self):
-        # Calls are [program, *args]: gh api --method VERB PATH ...
-        return [c for c in self.calls("gh") if c[2:4] in (["--method", "PATCH"], ["--method", "DELETE"])
-                or (c[2:4] == ["--method", "POST"] and c[4].endswith("/comments"))]
+        # Calls are [program, *args]: gh api --method VERB PATH ... and git push LEASE origin :REF
+        return [c for c in self.calls() if c[:4] == ["gh", "api", "--method", "PATCH"]
+                or (c[:4] == ["gh", "api", "--method", "POST"] and c[4].endswith("/comments"))
+                or (c[:2] == ["git", "push"] and c[-1].startswith(":"))]
 
     def test_identical_open_pr_suppresses_another_pr(self):
         self.assertTrue(self.prepare())
@@ -1960,7 +1972,7 @@ class UpdatePackagesTests(unittest.TestCase):
         create = calls.index(next(c for c in calls if c[:3] == ["gh", "pr", "create"]))
         comment = calls.index(next(c for c in calls if c[4:5] == ["repos/Cratis/Fixture/issues/5/comments"]))
         close = calls.index(next(c for c in calls if c[2:4] == ["--method", "PATCH"]))
-        delete = calls.index(next(c for c in calls if c[2:4] == ["--method", "DELETE"]))
+        delete = calls.index(next(c for c in calls if c[:2] == ["git", "push"] and c[-1].startswith(":")))
         self.assertLess(create, comment)
         self.assertLess(comment, close)
         self.assertLess(close, delete)
@@ -2016,6 +2028,57 @@ class UpdatePackagesTests(unittest.TestCase):
                           self.last_result.stdout)
         fetched = [c[-1] for c in self.calls("git") if c[1] == "fetch" and "origin" in c]
         self.assertEqual(fetched, [f"refs/heads/automation/package-update-{n}-1" for n in (5, 6, 8, 9)])
+
+    def test_pr_opened_by_another_account_is_left_untouched(self):
+        for app_slug, opener in (("", "person"), ("", "-"), ("", "update-app[bot]"),
+                                 ("update-app", "update-bot"), ("update-app", "update-app")):
+            with self.subTest(app_slug=app_slug, opener=opener):
+                self.setUp()
+                self.env["APP_SLUG"] = app_slug
+                self.assertTrue(self.prepare())
+                self.open_pr(5, self.update_commit({"dependencies.txt": "older update\n"}), opener=opener)
+                self.open_pr(6, self.identical_commit(), opener=opener)
+                self.assert_step_ok(PUBLISH)
+                self.assertTrue(self.pr.exists())
+                self.assertEqual(self.close_calls(), [])
+                for number in (5, 6):
+                    self.assertIn(f"automation/package-update-{number}-1", self.remote_branches())
+                    self.assertIn(f"::notice::Leaving https://github.com/Cratis/Fixture/pull/{number} unchanged: "
+                                  f"it was opened by {opener}", self.last_result.stdout)
+
+    def test_app_token_supersedes_the_prs_its_app_opened(self):
+        self.env["APP_SLUG"] = "update-app"
+        self.env["FAIL_USER"] = "1"  # an installation token cannot read /user
+        self.assertTrue(self.prepare())
+        self.open_pr(5, self.update_commit({"dependencies.txt": "older update\n"}), opener="update-app[bot]")
+        self.assert_step_ok(PUBLISH)
+        self.assertEqual(self.closed(), [5])
+        self.assertNotIn("automation/package-update-5-1", self.remote_branches())
+
+    def test_unknown_publishing_account_fails_before_any_publication(self):
+        for options in ({"FAIL_USER": "1"}, {"TOKEN_LOGIN": ""}, {"TOKEN_LOGIN": "null"}, {"TOKEN_LOGIN": "-"}):
+            with self.subTest(options=options):
+                self.setUp()
+                self.assertTrue(self.prepare())
+                self.open_pr(5, self.update_commit({"dependencies.txt": "older update\n"}))
+                self.env.update(options)
+                self.assertNotEqual(self.run_step(PUBLISH), 0)
+                self.assertFalse(self.pr.exists())
+                self.assertFalse(any(c[:2] == ["git", "push"] for c in self.calls()))
+                self.assertEqual(self.close_calls(), [])
+
+    def test_branch_that_moves_just_before_the_delete_is_kept(self):
+        self.assertTrue(self.prepare())
+        older = self.update_commit({"dependencies.txt": "older update\n"})
+        self.open_pr(5, older)
+        late = self.update_commit({"Dockerfile": "late push\n"}, parent=older, message="Late push")
+        self.git("push", "origin", f"{late}:refs/heads/late")
+        self.env["MOVE_BEFORE_DELETE"] = late
+        self.assert_step_ok(PUBLISH)
+        self.assertEqual(self.closed(), [5])
+        self.assertEqual(self.git("--git-dir", str(self.remote), "rev-parse", "automation/package-update-5-1"), late)
+        self.assertIn("::warning::Closed https://github.com/Cratis/Fixture/pull/5 but kept branch "
+                      "automation/package-update-5-1", self.last_result.stdout)
 
     def test_next_publication_reuses_the_first_visible_identical_candidate(self):
         self.assertTrue(self.prepare())
