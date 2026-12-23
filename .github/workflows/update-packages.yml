@@ -2352,30 +2352,49 @@ jobs:
           # update commit (GitHub can restore it from the closed PR). A PR that
           # changed since the lookup is left open. Any API failure fails the job.
           close_superseded() {
-            local entry number url head_ref head_sha state remote_head closed=0
+            local entry number url head_ref head_sha state inspected remote_head closed=0
+            local fields='[.state, .head.sha, .head.ref, .base.ref] | @tsv'
             check_fuse
             for entry in ${owned[@]+"${owned[@]}"}; do
               IFS=$'\t' read -r number url head_ref head_sha <<< "$entry"
               if [ "$number" = "$keep_number" ]; then continue; fi
               note="Superseding $url failed; it or its branch $head_ref may remain. The current package-update PR is $keep_url. No automatic retry."
-              state=$(gh api "repos/$CALLER_REPOSITORY/pulls/$number" \
-                --jq '[.state, .head.sha, .head.ref, .base.ref] | @tsv')
-              if [ "$state" != "open"$'\t'"$head_sha"$'\t'"$head_ref"$'\t'"$BASE_BRANCH" ]; then
+              inspected="$head_sha"$'\t'"$head_ref"$'\t'"$BASE_BRANCH"
+              state=$(gh api "repos/$CALLER_REPOSITORY/pulls/$number" --jq "$fields")
+              if [ "$state" != "open"$'\t'"$inspected" ]; then
                 echo "::warning::Leaving $url unchanged: it changed after the lookup."
                 continue
               fi
               gh api --method POST "repos/$CALLER_REPOSITORY/issues/$number/comments" \
                 -f "body=Superseded by $keep_url, which carries the current package updates." --jq .id
-              state=$(gh api --method PATCH "repos/$CALLER_REPOSITORY/pulls/$number" -f state=closed --jq .state)
-              test "$state" = closed
+              # Read again: the PR can change while the comment is posted. GitHub has no
+              # conditional close, so a change after this read is caught in the close
+              # response instead, and the branch is then kept.
+              state=$(gh api "repos/$CALLER_REPOSITORY/pulls/$number" --jq "$fields")
+              if [ "$state" != "open"$'\t'"$inspected" ]; then
+                echo "::warning::Leaving $url open although it has a superseded comment: it changed while the comment was posted."
+                continue
+              fi
+              state=$(gh api --method PATCH "repos/$CALLER_REPOSITORY/pulls/$number" -f state=closed --jq "$fields")
+              [ "${state%%$'\t'*}" = closed ]
+              if [ "$state" != "closed"$'\t'"$inspected" ]; then
+                echo "::warning::Closed $url while it was being changed and kept branch $head_ref. Reopen the pull request if it is still needed."
+                continue
+              fi
               # The lease makes the remote refuse the delete unless the branch still
               # points at the inspected commit, so a later push is never lost.
               # (The REST ref API and GraphQL deleteRef accept no expected SHA.)
               if ! git push "--force-with-lease=refs/heads/$head_ref:$head_sha" origin ":refs/heads/$head_ref"; then
-                remote_head=$(git ls-remote origin "refs/heads/$head_ref")
+                # ls-remote also lists refs that merely end in this name; keep the exact one.
+                remote_head=$(git ls-remote origin "refs/heads/$head_ref" |
+                  awk -F '\t' -v ref="refs/heads/$head_ref" '$2 == ref { print $1 }')
                 # Still there unchanged: the delete itself failed, so fail the job.
-                test "$remote_head" != "$head_sha"$'\t'"refs/heads/$head_ref"
-                echo "::warning::Closed $url but kept branch $head_ref: it no longer points at the inspected update commit."
+                test "$remote_head" != "$head_sha"
+                if [ -n "$remote_head" ]; then
+                  echo "::warning::Closed $url but kept branch $head_ref: it no longer points at the inspected update commit."
+                else
+                  echo "::notice::Closed $url; its branch $head_ref was already deleted."
+                fi
               fi
               echo "Closed $url as superseded by $keep_url."
               closed=$((closed + 1))

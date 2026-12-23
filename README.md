@@ -206,7 +206,7 @@ or start background writers.
   does not implicitly push/fork or prompt. It creates an ordinary PR against the
   default branch, with only the optional caller-selected label. The body is a
   user-facing `## Changed` release note, not an internal validation narrative.
-- **At most one open package-update PR.** Before reserving a branch, the workflow lists
+- **At most one open package-update PR per publishing account.** Before reserving a branch, the workflow lists
   the caller's open PRs and considers only its own: opened by the account it publishes
   as (the automation App or the PAT's owner), head branch in the caller
   repository (never a fork) named `automation/package-update-<run>-<attempt>`, the
@@ -225,7 +225,9 @@ or start background writers.
     deleting its branch only if that branch still points at the inspected commit, which
     the remote itself checks, so a later push is kept and reported
     (GitHub's **Restore branch** on the closed PR undoes this). A PR whose state, head
-    or base changed after the lookup is left open with a warning.
+    or base changed after the lookup is left open with a warning. GitHub cannot close a PR
+    conditionally: if one changes at the very moment it is closed, its branch is kept and
+    a warning asks you to reopen it.
   - A failed or unexpected lookup fails the job before anything is published; a
     failed comment, close or branch deletion fails the job after naming the PR. No
     step is retried.

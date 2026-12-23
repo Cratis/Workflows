@@ -82,6 +82,8 @@ if name == "git":
         assert len(sha) == 40 and set(sha) <= set("0123456789abcdef"), args
         if os.environ.get("FAIL_DELETE") == "1":
             sys.exit(34)
+        if os.environ.get("GONE_BEFORE_DELETE") == "1":
+            subprocess.run([os.environ["REAL_GIT"], "--git-dir", os.environ["REMOTE"], "update-ref", "-d", ref], check=True)
         if os.environ.get("MOVE_BEFORE_DELETE"):
             # Someone pushes to the closed PR's branch just before the delete reaches the remote.
             subprocess.run([os.environ["REAL_GIT"], "--git-dir", os.environ["REMOTE"],
@@ -153,7 +155,9 @@ if name == "gh":
             assert pr.get("head_repo", "Cratis/Fixture") == "Cratis/Fixture" and pr["head_ref"].startswith("automation/"), pr
             assert args == ["api", args[1], "--jq", "[.state, .head.sha, .head.ref, .base.ref] | @tsv"], args
             state = "closed" if number in closed_numbers or pr.get("closed") else "open"
-            print("\t".join([state, pr.get("current_sha", pr["head_sha"]), pr["head_ref"], pr.get("base_ref", "main")]))
+            commented = Path(os.environ["CLOSED_PRS"] + ".commented").exists()
+            base_ref = "release" if commented and os.environ.get("RETARGET") == "comment" else pr.get("base_ref", "main")
+            print("\t".join([state, pr.get("current_sha", pr["head_sha"]), pr["head_ref"], base_ref]))
             sys.exit(0)
         if args[1:3] == ["--method", "POST"] and args[3].endswith("/comments"):
             number = int(args[3].split("/")[-2])
@@ -162,16 +166,20 @@ if name == "gh":
             assert args[5].startswith("body=Superseded by https://github.com/Cratis/Fixture/pull/"), args
             if os.environ.get("FAIL_COMMENT") == "1":
                 sys.exit(32)
+            Path(os.environ["CLOSED_PRS"] + ".commented").touch()
             print("1")
             sys.exit(0)
         if args[1:3] == ["--method", "PATCH"]:
-            assert args[3].startswith(pulls) and args[4:] == ["-f", "state=closed", "--jq", ".state"], args
+            assert args[3].startswith(pulls) and args[4:] == [
+                "-f", "state=closed", "--jq", "[.state, .head.sha, .head.ref, .base.ref] | @tsv"], args
             number = int(args[3][len(pulls):])
             if os.environ.get("FAIL_CLOSE") == "1":
                 sys.exit(33)
             with closed.open("a") as record:
                 record.write(json.dumps({"number": number}) + "\n")
-            print("closed")
+            pr = next(pr for pr in open_prs if pr["number"] == number)
+            print("\t".join(["closed", pr["head_sha"], pr["head_ref"],
+                             "release" if os.environ.get("RETARGET") == "close" else "main"]))
             sys.exit(0)
         if args[1:3] == ["--method", "POST"]:
             assert args == ["api", "--method", "POST", "repos/Cratis/Fixture/git/refs",
@@ -2079,6 +2087,37 @@ class UpdatePackagesTests(unittest.TestCase):
         self.assertEqual(self.git("--git-dir", str(self.remote), "rev-parse", "automation/package-update-5-1"), late)
         self.assertIn("::warning::Closed https://github.com/Cratis/Fixture/pull/5 but kept branch "
                       "automation/package-update-5-1", self.last_result.stdout)
+
+    def test_pr_retargeted_while_being_superseded_keeps_its_branch(self):
+        for moment, closed, warning in (("comment", [], "::warning::Leaving https://github.com/Cratis/Fixture/pull/5 open"),
+                                        ("close", [5], "::warning::Closed https://github.com/Cratis/Fixture/pull/5 while")):
+            with self.subTest(moment=moment):
+                self.setUp()
+                self.assertTrue(self.prepare())
+                self.open_pr(5, self.update_commit({"dependencies.txt": "older update\n"}))
+                self.env["RETARGET"] = moment
+                self.assert_step_ok(PUBLISH)
+                self.assertEqual(self.closed(), closed)
+                self.assertIn("automation/package-update-5-1", self.remote_branches())
+                self.assertIn(warning, self.last_result.stdout)
+
+    def test_failed_delete_is_not_hidden_by_a_ref_with_the_same_ending(self):
+        self.assertTrue(self.prepare())
+        older = self.update_commit({"dependencies.txt": "older update\n"})
+        self.open_pr(5, older)
+        self.git("push", "origin", f"{older}:refs/archive/refs/heads/automation/package-update-5-1")
+        self.env["FAIL_DELETE"] = "1"
+        self.assertNotEqual(self.run_step(PUBLISH), 0)
+        self.assertIn("Superseding https://github.com/Cratis/Fixture/pull/5 failed", self.last_result.stderr)
+
+    def test_branch_already_deleted_is_not_reported_as_kept(self):
+        self.assertTrue(self.prepare())
+        self.open_pr(5, self.update_commit({"dependencies.txt": "older update\n"}))
+        self.env["GONE_BEFORE_DELETE"] = "1"
+        self.assert_step_ok(PUBLISH)
+        self.assertEqual(self.closed(), [5])
+        self.assertIn("automation/package-update-5-1 was already deleted", self.last_result.stdout)
+        self.assertNotIn("kept branch", self.last_result.stdout)
 
     def test_next_publication_reuses_the_first_visible_identical_candidate(self):
         self.assertTrue(self.prepare())
