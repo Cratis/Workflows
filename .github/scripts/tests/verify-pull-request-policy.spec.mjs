@@ -34,10 +34,15 @@ function intent(labels, { live, author = "someone" } = {}) {
     writeFileSync(path, typeof live === "string" ? live : JSON.stringify(live ?? {}));
     return run("release-intent", { PR_JSON: path, PR_LABELS: JSON.stringify(labels), PR_AUTHOR: author });
 }
+function title(event, live) {
+    const path = join(root, `pr-${counter++}.json`);
+    writeFileSync(path, typeof live === "string" ? live : JSON.stringify(live === undefined ? {} : { number: 7, title: live.title }));
+    return run("title-skip-token", { PR_JSON: path, PR_TITLE: event });
+}
 const good = {
     EVENT_NAME: "pull_request", PR_BASE: "main", PR_AUTHOR: "someone", RELEASE_INTENT: "true",
     NODE_OUTCOME: "success", TOOLS_OUTCOME: "success", CHECKOUT_OUTCOME: "success", PULL_OUTCOME: "success",
-    NOTES_OUTCOME: "success", INTENT_OUTCOME: "success", RECORDS_OUTCOME: "success", RECORDS_EXIT: "0",
+    NOTES_OUTCOME: "success", TITLE_OUTCOME: "success", INTENT_OUTCOME: "success", RECORDS_OUTCOME: "success", RECORDS_EXIT: "0",
     DRIFT_TREE_OUTCOME: "success", DRIFT_READY: "true", DRIFT_OUTCOME: "success",
 };
 const aggregate = env => run("aggregate-policy", { ...good, ...env });
@@ -58,7 +63,7 @@ test("notes, shared live read and drift programs are byte-identical at the calle
 });
 
 test("blocking steps have ids, continue on error and guarded applicability", () => {
-    for (const id of ["node", "tools", "checkout", "pull", "notes", "intent", "records", "drift-tree", "drift"]) {
+    for (const id of ["node", "tools", "checkout", "pull", "notes", "title", "intent", "records", "drift-tree", "drift"]) {
         assert(step(id), id);
         assert.match(step(id), /continue-on-error: true/);
     }
@@ -77,6 +82,48 @@ test("blocking steps have ids, continue on error and guarded applicability", () 
     assert.match(workflow, /RECORDS_EXIT: \$\{\{ steps.records.outputs.exit-code \}\}/);
 });
 
+test("a CI skip token anywhere in the title fails and says that nothing would be released", () => {
+    for (const token of ["[skip ci]", "[ci skip]", "[no ci]", "[skip actions]", "[actions skip]", "[Skip CI]"]) {
+        for (const text of [`Fix the thing ${token}`, `${token} Fix the thing`, `Fix${token}the thing`]) {
+            const result = title(text, { title: text });
+            assert.equal(result.status, 1, text);
+            assert.ok(result.out.includes(`::error title=CI skip token in the title::`), result.out);
+            assert.ok(result.out.includes(token), "names the token");
+            assert.match(result.out, /merge commit message/);
+            assert.match(result.out, /nothing is released/);
+        }
+    }
+});
+
+test("a title that only mentions skipping CI passes", () => {
+    for (const text of ["Fix the thing", "Refuse skip ci tokens in titles", "[ci] Skip the slow job", "[skip] ci", "[skip-ci] Fix", "Fix [skip ci"]) {
+        const result = title(text, { title: text });
+        assert.equal(result.status, 0, result.out);
+        assert.equal(result.out.includes("::error"), false);
+    }
+});
+
+test("the title is the one the pull request has now; without the live read the event's title decides", () => {
+    assert.equal(title("Fix [skip ci]", { title: "Fix" }).status, 0, "corrected since the event");
+    assert.equal(title("Fix", { title: "Fix [skip ci]" }).status, 1, "added since the event");
+    for (const unread of [undefined, "not json"]) {
+        assert.equal(title("Fix [skip ci]", unread).status, 1);
+        assert.equal(title("Fix", unread).status, 0);
+    }
+    assert.equal(title("", undefined).status, 2, "no title to check is not a pass");
+});
+
+test("a title cannot inject workflow commands", () => {
+    const text = "Fix [skip ci]\n::warning::injected%0A";
+    const lines = title(text, { title: text }).out.split("\n");
+    assert.equal(lines.some(line => line.startsWith("::warning::")), false);
+});
+
+test("the title gate covers pull requests into every branch", () => {
+    assert.match(step("title"), /github.event_name == 'pull_request' && steps.tools.outcome == 'success'/);
+    assert.doesNotMatch(step("title"), /base.ref|inputs\.|user.login/);
+});
+
 test("work-record guard retains its pin, checksum and allowlist inputs and reports exit 2", () => {
     const guard = readFileSync(".github/workflows/verify-no-work-records.yml", "utf8");
     for (const pattern of [/https:\/\/raw.githubusercontent.com\/Cratis\/Workflows\/[^'\s]+/, /script_sha256='[a-f0-9]+'/]) {
@@ -92,7 +139,7 @@ test("work-record guard retains its pin, checksum and allowlist inputs and repor
 });
 
 test("each blocking failure, missing or skipped outcome independently fails aggregation", () => {
-    for (const key of ["NODE_OUTCOME", "TOOLS_OUTCOME", "CHECKOUT_OUTCOME", "PULL_OUTCOME", "NOTES_OUTCOME", "INTENT_OUTCOME", "RECORDS_OUTCOME"]) {
+    for (const key of ["NODE_OUTCOME", "TOOLS_OUTCOME", "CHECKOUT_OUTCOME", "PULL_OUTCOME", "NOTES_OUTCOME", "TITLE_OUTCOME", "INTENT_OUTCOME", "RECORDS_OUTCOME"]) {
         for (const outcome of ["failure", "", "skipped", "cancelled"]) {
             const result = aggregate({ [key]: outcome });
             assert.equal(result.status, 1, `${key}=${outcome}: ${result.out}`);
