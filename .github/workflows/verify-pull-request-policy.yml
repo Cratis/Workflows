@@ -887,6 +887,36 @@ jobs:
           ].join("\n"));
           process.exit(failing ? 1 : 0);
           JS
+      # GitHub skips push and pull_request workflows when the head commit message holds a CI skip token. The merge commit
+      # message carries the title (not the description), so a token there stops the publish run on the merged branch.
+      - name: Refuse a CI skip token in the title
+        id: title
+        if: ${{ !cancelled() && github.event_name == 'pull_request' && steps.tools.outcome == 'success' }}
+        continue-on-error: true
+        env:
+          PR_JSON: ${{ runner.temp }}/pull-request.json
+          PR_TITLE: ${{ github.event.pull_request.title }}
+        run: |
+          node - <<'JS'
+          "use strict";
+          // cratis:program title-skip-token
+          const fs = require("node:fs");
+          let title = process.env.PR_TITLE || "";
+          try {
+              const live = JSON.parse(fs.readFileSync(process.env.PR_JSON, "utf8"));
+              if (typeof live.title === "string") title = live.title;
+          } catch { /* The shared read already reports the payload fallback. */ }
+          if (!title) {
+              console.log("::error title=CI skip token in the title::Could not read the pull request title.");
+              process.exit(2);
+          }
+          const token = /\[(?:skip ci|ci skip|no ci|skip actions|actions skip)\]/i.exec(title);
+          if (token) {
+              console.log(`::error title=CI skip token in the title::Remove ${token[0]} from the pull request title. The title becomes part of the merge commit message, and GitHub then skips the workflows that run on the push: the target branch is not verified and nothing is released.`);
+              process.exit(1);
+          }
+          console.log("The title carries no CI skip token.");
+          JS
       - name: Require exactly one release-intent label
         id: intent
         if: ${{ !cancelled() && inputs.release-intent && github.event_name == 'pull_request' && github.event.pull_request.base.ref == 'main' && steps.tools.outcome == 'success' }}
@@ -1221,6 +1251,7 @@ jobs:
           CHECKOUT_OUTCOME: ${{ steps.checkout.outcome }}
           PULL_OUTCOME: ${{ steps.pull.outcome }}
           NOTES_OUTCOME: ${{ steps.notes.outcome }}
+          TITLE_OUTCOME: ${{ steps.title.outcome }}
           INTENT_OUTCOME: ${{ steps.intent.outcome }}
           RECORDS_OUTCOME: ${{ steps.records.outcome }}
           RECORDS_EXIT: ${{ steps.records.outputs.exit-code }}
@@ -1258,6 +1289,7 @@ jobs:
           gate("Merge checkout", env.CHECKOUT_OUTCOME);
           gate("Pull request read", env.PULL_OUTCOME, pr);
           gate("Release notes", env.NOTES_OUTCOME, pr);
+          gate("Pull request title", env.TITLE_OUTCOME, pr);
           gate("Release intent", env.INTENT_OUTCOME, pr && env.PR_BASE === "main" && env.RELEASE_INTENT === "true");
           gate("Work records", env.RECORDS_OUTCOME);
           if (env.RECORDS_EXIT !== "0") {
