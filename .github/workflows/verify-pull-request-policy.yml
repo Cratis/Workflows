@@ -912,7 +912,7 @@ jobs:
           }
           const token = /\[(?:skip ci|ci skip|no ci|skip actions|actions skip)\]/i.exec(title);
           if (token) {
-              console.log(`::error title=CI skip token in the title::Remove ${token[0]} from the pull request title. The title becomes part of the merge commit message, and GitHub then skips the workflows that run on the push: main is not verified and nothing is released.`);
+              console.log(`::error title=CI skip token in the title::Remove ${token[0]} from the pull request title. The title becomes part of the merge commit message, and GitHub then skips the workflows that run on the push: the target branch is not verified and nothing is released.`);
               process.exit(1);
           }
           console.log("The title carries no CI skip token.");

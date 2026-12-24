@@ -1016,8 +1016,9 @@ failure; `verify-release-intent.yml` does the same.
 The title gate fails a pull request into any branch whose title holds a CI skip token
 (`[skip ci]`, `[ci skip]`, `[no ci]`, `[skip actions]` or `[actions skip]`). The merge
 commit message carries the title, and GitHub then skips the workflows that run on the
-push, so `main` is not verified and nothing is released. The description is not part of
-that message, so it may mention the tokens.
+push, so the target branch is not verified and nothing is released. The description is
+not checked: with the merge settings Cratis repositories use (`merge_commit_message` is
+`PR_TITLE`) it is not part of that message.
 Notes retain the default-branch, release-label and Dependabot rules below. The
 reusable declares no permissions; callers grant `contents: read` and
 `pull-requests: read`. The intent gate never mutates labels and never fails

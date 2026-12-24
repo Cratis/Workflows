@@ -198,7 +198,7 @@ test("drift failures only warn; non-PR events and disabled or stacked intent may
         assert.equal(result.status, 0, result.out);
         assert.match(result.summary, /warn \(not checked\)/);
     }
-    assert.equal(aggregate({ EVENT_NAME: "push", PULL_OUTCOME: "skipped", NOTES_OUTCOME: "skipped", INTENT_OUTCOME: "skipped", DRIFT_OUTCOME: "skipped" }).status, 0);
+    assert.equal(aggregate({ EVENT_NAME: "push", PULL_OUTCOME: "skipped", NOTES_OUTCOME: "skipped", TITLE_OUTCOME: "skipped", INTENT_OUTCOME: "skipped", DRIFT_OUTCOME: "skipped" }).status, 0);
     assert.equal(aggregate({ PR_BASE: "feature", INTENT_OUTCOME: "skipped" }).status, 0);
     assert.equal(aggregate({ RELEASE_INTENT: "false", INTENT_OUTCOME: "skipped" }).status, 0);
 });
