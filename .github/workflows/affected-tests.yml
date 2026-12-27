@@ -238,6 +238,14 @@ jobs:
           echo "projects=$projects" >> "$GITHUB_OUTPUT"
           echo "Merge-time projects: $projects"
 
+      # Shows whether the support runner's memory limit fits this job. The figures cover the whole container and include file cache.
+      - name: Report the container's peak memory
+        if: always()
+        run: |
+          for file in memory.max memory.peak memory.events; do
+            echo "$file: $(cat "/sys/fs/cgroup/$file" 2>/dev/null | tr '\n' ' ' || true)"
+          done
+
   test:
     name: Test
     needs: detect
@@ -479,4 +487,12 @@ jobs:
               echo "::error title=affected-tests::a job ended as '$result'"
               exit 1
             fi
+          done
+
+      # Shows whether the support runner's memory limit fits this job. The figures cover the whole container and include file cache.
+      - name: Report the container's peak memory
+        if: always()
+        run: |
+          for file in memory.max memory.peak memory.events; do
+            echo "$file: $(cat "/sys/fs/cgroup/$file" 2>/dev/null | tr '\n' ' ' || true)"
           done
