@@ -830,8 +830,8 @@ silently skip tests in one repository only.
 The workflow always ends in one aggregator job named `Affected tests` (`if: always()`, checking every `needs.*.result`).
 Require that check, never the individual jobs, so a skipped job cannot hang a required check.
 
-Every job, the aggregator included, runs on `runs-on`: a called workflow's jobs bill the caller, so a private repository
-keeps the whole workflow on its self-hosted runners. Only the `merge` job writes; every other job declares
+Every job, the aggregator included, runs on a runner the caller chooses: a called workflow's jobs bill the caller, so a
+private repository keeps the whole workflow on its self-hosted runners. Only the `merge` job writes; every other job declares
 `contents: read`. The caller still grants `contents: write`, because GitHub checks a called job's permissions against
 the caller's even when the job never runs, but the pull request and nightly jobs never receive it.
 
@@ -839,6 +839,7 @@ the caller's even when the job never runs, but the pull request and nightly jobs
 |---|---|---|
 | `cli-version` | required | Exact `Cratis.Cli` version providing `cratis affected`. The caller pins it, so a CLI release cannot change every repository at once. A range or `latest` is rejected. |
 | `runs-on` | `ubuntu-latest` | Runner label; private repositories use `cratis-arc`. **Never route the pull request jobs of a public repository to a self-hosted runner.** |
+| `support-runs-on` | empty | Runner label of the two jobs that build nothing: change detection and the aggregator. Set it to a smaller runner so they do not wait for a build runner. Empty uses `runs-on`, and the same rule for public repositories applies. |
 | `mode` | `auto` | `auto` derives the mode from the event; or force `pr`, `merge` or `nightly`. |
 | `level` | `test` | PR runs currently use project-level selection for both `test` and `project`. This can run more tests but needs no coverage maps. Merge and nightly modes still run everything. |
 | `configuration` | `Release` | Build configuration. |

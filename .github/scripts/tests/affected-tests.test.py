@@ -51,6 +51,9 @@ class WorkflowContract(unittest.TestCase):
     def test_runner_is_an_input_defaulting_to_a_hosted_runner(self):
         self.assertEqual(triggers(workflow())["workflow_call"]["inputs"]["runs-on"]["default"], "ubuntu-latest")
 
+    def test_the_support_runner_is_empty_by_default_so_a_caller_that_omits_it_keeps_one_runner(self):
+        self.assertEqual(triggers(workflow())["workflow_call"]["inputs"]["support-runs-on"]["default"], "")
+
     def test_every_job_has_a_timeout(self):
         for name, job in workflow()["jobs"].items():
             self.assertIn("timeout-minutes", job, name)
@@ -75,7 +78,9 @@ class WorkflowContract(unittest.TestCase):
     def test_every_job_runs_on_the_callers_runner(self):
         # A called workflow's jobs bill the caller, so a private caller must be able to keep every job off hosted runners.
         for name, job in workflow()["jobs"].items():
-            self.assertEqual(job["runs-on"], "${{ inputs.runs-on }}", name)
+            # Only the jobs that build nothing may use another runner, and it falls back to the caller's.
+            expected = "${{ inputs.support-runs-on || inputs.runs-on }}" if name in ("detect", "affected-tests") else "${{ inputs.runs-on }}"
+            self.assertEqual(job["runs-on"], expected, name)
 
     def test_third_party_actions_are_pinned_by_full_sha(self):
         for name, step in all_steps(workflow()):
