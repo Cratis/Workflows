@@ -836,8 +836,8 @@ silently skip tests in one repository only.
 The workflow always ends in one aggregator job named `Affected tests` (`if: always()`, checking every `needs.*.result`).
 Require that check, never the individual jobs, so a skipped job cannot hang a required check.
 
-Every job, the aggregator included, runs on `runs-on`: a called workflow's jobs bill the caller, so a private repository
-keeps the whole workflow on its self-hosted runners. Only the `merge` job writes; every other job declares
+Every job, the aggregator included, runs on a runner the caller chooses: a called workflow's jobs bill the caller, so a
+private repository keeps the whole workflow on its self-hosted runners. Only the `merge` job writes; every other job declares
 `contents: read`. The caller still grants `contents: write`, because GitHub checks a called job's permissions against
 the caller's even when the job never runs, but the pull request and nightly jobs never receive it.
 
@@ -845,6 +845,7 @@ the caller's even when the job never runs, but the pull request and nightly jobs
 |---|---|---|
 | `cli-version` | required | Exact `Cratis.Cli` version providing `cratis affected`. The caller pins it, so a CLI release cannot change every repository at once. A range or `latest` is rejected. |
 | `runs-on` | `ubuntu-latest` | Runner label; private repositories use `cratis-arc`. **Never route the pull request jobs of a public repository to a self-hosted runner.** |
+| `support-runs-on` | empty | Runner label of the two jobs that build nothing: change detection and the aggregator. Set it to a smaller runner so they do not wait for a build runner. Empty uses `runs-on`, and the same rule for public repositories applies. |
 | `mode` | `auto` | `auto` derives the mode from the event; or force `pr`, `merge` or `nightly`. |
 | `level` | `test` | PR runs currently use project-level selection for both `test` and `project`. This can run more tests but needs no coverage maps. Merge and nightly modes still run everything. |
 | `configuration` | `Release` | Build configuration. |
@@ -1019,6 +1020,12 @@ applies only to PRs targeting `main` and can be disabled with `release-intent: f
 When such a PR is opened without labels, the intent check waits 20 seconds before reading
 them, so a label added right after opening cancels that run instead of leaving a stale
 failure; `verify-release-intent.yml` does the same.
+The title gate fails a pull request into any branch whose title holds a CI skip token
+(`[skip ci]`, `[ci skip]`, `[no ci]`, `[skip actions]` or `[actions skip]`). The merge
+commit message carries the title, and GitHub then skips the workflows that run on the
+push, so the target branch is not verified and nothing is released. The description is
+not checked: with the merge settings Cratis repositories use (`merge_commit_message` is
+`PR_TITLE`) it is not part of that message.
 Notes retain the default-branch, release-label and Dependabot rules below. The
 reusable declares no permissions; callers grant `contents: read` and
 `pull-requests: read`. The intent gate never mutates labels and never fails
@@ -1038,7 +1045,7 @@ jobs:
 ```
 
 This sample shows only the gate job. A complete caller also declares the triggers and
-the concurrency group above. Notes and intent run only for `pull_request` events; a caller on another event gets
+the concurrency group above. Notes, title and intent run only for `pull_request` events; a caller on another event gets
 only the work-record policy.
 
 The merge-tree checkout uses `persist-credentials: false` and is scanned by the

@@ -19,6 +19,10 @@ on:
         description: Runner label. Never a self-hosted runner for the pull_request jobs of a public repository; private repositories use cratis-arc.
         type: string
         default: ubuntu-latest
+      support-runs-on:
+        description: Runner label of the two jobs that build nothing, change detection and the aggregator. Empty uses runs-on; the same rule for public repositories applies.
+        type: string
+        default: ""
       mode:
         description: auto derives the mode from the event; or force pr, merge or nightly.
         type: string
@@ -111,7 +115,7 @@ jobs:
   # merge job even when it never runs it, and a job without its own permissions would inherit that write access.
   detect:
     name: Detect affected projects
-    runs-on: ${{ inputs.runs-on }}
+    runs-on: ${{ inputs.support-runs-on || inputs.runs-on }}
     timeout-minutes: 30
     permissions:
       contents: read
@@ -233,6 +237,14 @@ jobs:
           fi
           echo "projects=$projects" >> "$GITHUB_OUTPUT"
           echo "Merge-time projects: $projects"
+
+      # Shows whether the support runner's memory limit fits this job. The figures cover the whole container and include file cache.
+      - name: Report the container's peak memory
+        if: always()
+        run: |
+          for file in memory.max memory.peak memory.events; do
+            echo "$file: $(cat "/sys/fs/cgroup/$file" 2>/dev/null | tr '\n' ' ' || true)"
+          done
 
   test:
     name: Test
@@ -458,7 +470,7 @@ jobs:
     name: Affected tests
     if: always()
     needs: [detect, test, merge]
-    runs-on: ${{ inputs.runs-on }}
+    runs-on: ${{ inputs.support-runs-on || inputs.runs-on }}
     timeout-minutes: 5
     permissions:
       contents: read
@@ -475,4 +487,12 @@ jobs:
               echo "::error title=affected-tests::a job ended as '$result'"
               exit 1
             fi
+          done
+
+      # Shows whether the support runner's memory limit fits this job. The figures cover the whole container and include file cache.
+      - name: Report the container's peak memory
+        if: always()
+        run: |
+          for file in memory.max memory.peak memory.events; do
+            echo "$file: $(cat "/sys/fs/cgroup/$file" 2>/dev/null | tr '\n' ' ' || true)"
           done
