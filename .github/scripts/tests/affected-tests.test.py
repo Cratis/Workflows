@@ -121,6 +121,27 @@ class WorkflowContract(unittest.TestCase):
                     self.assertEqual(len(installer), 1)
                     self.assertLess(installer[0], i)
 
+    def test_the_build_cache_is_opt_in_and_restored_after_node_and_before_the_build(self):
+        document = workflow()
+        inputs = triggers(document)["workflow_call"]["inputs"]
+        self.assertEqual(inputs["build-cache"]["type"], "boolean")
+        self.assertIs(inputs["build-cache"]["default"], False, "A repository that omits it must keep exactly the build it had")
+        self.assertEqual(inputs["build-cache-flavor"]["default"], "")
+        test_steps = document["jobs"]["test"]["steps"]
+        names = [step.get("name", step.get("uses", "")) for step in test_steps]
+        restore = next(step for step in test_steps if step.get("name") == "Restore the build cache")
+        self.assertEqual(restore["if"], "inputs.build-cache")
+        self.assertEqual(restore["uses"].split(" ")[0], "./.github/actions/build-cache", "The repository's own action, never one from the pinned workflows checkout")
+        self.assertEqual(restore["with"], {"mode": "restore", "flavor": "${{ inputs.build-cache-flavor }}"})
+        index = names.index("Restore the build cache")
+        self.assertGreater(index, names.index("Setup node"), "Making a restored build current is a script that needs Node")
+        self.assertLess(index, names.index("Select and run the tests"), "The build must find the restored outputs")
+
+    def test_the_build_cache_is_restored_for_the_test_job_only(self):
+        # The merge job runs every test with coverage and builds differently; it does not restore a cache it was not given a flavor for.
+        merge_steps = workflow()["jobs"]["merge"]["steps"]
+        self.assertFalse([step for step in merge_steps if step.get("name") == "Restore the build cache"])
+
     def test_self_hosted_setup_uses_a_writable_dotnet_directory(self):
         for name, step in all_steps(workflow()):
             if step.get("uses", "").startswith("actions/setup-dotnet@"):
