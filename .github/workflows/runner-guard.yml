@@ -1,0 +1,87 @@
+# Copyright (c) Cratis. All rights reserved.
+# Licensed under the MIT license. See LICENSE file in the project root for full license information.
+name: Runner Guard
+
+# Reusable gate for a private repository's own workflows: no job may be scheduled on a GitHub-hosted runner, and every
+# artifact upload sets retention-days. Every hosted job bills Actions minutes (one-minute minimum per job, Windows 2x,
+# macOS 10x) against the organization's fixed monthly quota; in October 2026 overlooked hosted jobs drained all of it in four
+# days. This is the other half of check-public-runners.yml, which keeps self-hosted runners out of public repositories.
+#
+# The repository's own workflows are only read, never executed.
+#
+#   on:
+#     pull_request:
+#       paths: [".github/workflows/**"]
+#     schedule:
+#       - cron: "17 4 * * 1"
+#   permissions:
+#     contents: read
+#   jobs:
+#     runner-guard:
+#       uses: Cratis/Workflows/.github/workflows/runner-guard.yml@main
+
+on:
+  workflow_call:
+    inputs:
+      runs-on:
+        description: Runner label the gate job runs on. A light, Docker-free runner is enough.
+        type: string
+        required: false
+        default: cratis-arc-small
+      allowed-hosted-workflow:
+        description: Optional path of the one workflow that may name a hosted runner, such as a dispatch-only Windows smoke.
+        type: string
+        required: false
+        default: ""
+
+permissions:
+  contents: read
+
+jobs:
+  no-hosted-runners:
+    name: No GitHub-hosted runners
+    runs-on: ${{ inputs.runs-on }}
+    timeout-minutes: 5
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Every runs-on resolves to a private runner
+        shell: bash
+        env:
+          ALLOWED: ${{ inputs.allowed-hosted-workflow }}
+        run: |
+          set -euo pipefail
+          offenders=$(grep -rn --include='*.yml' --include='*.yaml' -E 'runs-on:.*((ubuntu|windows|macos)-[a-z0-9.]+)' .github/workflows/ \
+            | grep -vE ':[0-9]+:[[:space:]]*#' || true)
+          if [ -n "${ALLOWED}" ]; then
+            offenders=$(printf '%s\n' "${offenders}" | grep -vF "${ALLOWED}:" || true)
+          fi
+          offenders=$(printf '%s\n' "${offenders}" | sed '/^$/d')
+          if [ -n "${offenders}" ]; then
+            echo "::error::Hosted-runner references found - private repositories must resolve to the organization's runners"
+            echo "${offenders}"
+            echo ""
+            echo "Use: runs-on: \${{ vars.RUNNER_FORCE || 'cratis-arc' }} (builds, specs, deploys)"
+            echo " or: runs-on: \${{ vars.RUNNER_GATE || 'cratis-arc-small' }} (light guards - script and API checks, no Docker or real build)"
+            echo "If the runners are down, set the repository variable - do not edit workflows."
+            exit 1
+          fi
+          echo "OK: all runners resolve to the organization's runners."
+
+      - name: Every artifact upload sets retention-days
+        shell: bash
+        run: |
+          set -euo pipefail
+          offenders=""
+          while IFS= read -r f; do
+            grep -q 'retention-days' "$f" || offenders="${offenders} ${f}"
+          done < <(grep -rl --include='*.yml' --include='*.yaml' 'actions/upload-artifact' .github/workflows/ || true)
+          if [ -n "${offenders}" ]; then
+            echo "::error::Artifact uploads without retention-days found - the default is 90 days and bills storage"
+            for f in ${offenders}; do echo "  ${f}"; done
+            exit 1
+          fi
+          echo "OK: all artifact uploads set retention-days."
