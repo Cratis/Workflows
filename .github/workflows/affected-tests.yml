@@ -55,6 +55,14 @@ on:
         description: Shell commands run in the repository root before the build, for example installing packages that the build embeds or adding a package source with GITHUB_TOKEN. May append to GITHUB_ENV. Runs as the repository's own code on the checked out head.
         type: string
         default: ""
+      build-cache:
+        description: Restore the repository's own build cache before the build, by running its composite action at .github/actions/build-cache in restore mode with the flavor below. The action decides what the cache holds and how a restored build is made current for a fresh checkout; this workflow only gives it a place in the job. A repository without that action must leave this false. Runs as the repository's own code on the checked out head, like prepare-command.
+        type: boolean
+        default: false
+      build-cache-flavor:
+        description: Passed to the repository's build cache action as its flavor input, to tell this build apart from the repository's other builds of the same projects. Ignored unless build-cache is true.
+        type: string
+        default: ""
       collector:
         description: Coverage collector for the merge-time run, dotnet-coverage or coverlet.
         type: string
@@ -291,6 +299,15 @@ jobs:
         with:
           package-manager-cache: false
           node-version: ${{ inputs.node-version }}
+
+      # The repository's own action, from the checked out head: the same trust as prepare-command. It runs after Node is set up, because
+      # making a restored build current for a fresh checkout is a script, and before the build, so the build finds it.
+      - name: Restore the build cache
+        if: inputs.build-cache
+        uses: ./.github/actions/build-cache # zizmor: ignore[self-repository] the caller's own action, run as prepare-command is
+        with:
+          mode: restore
+          flavor: ${{ inputs.build-cache-flavor }}
 
       - name: Prepare the build
         if: inputs.prepare-command != ''
