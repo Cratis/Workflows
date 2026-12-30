@@ -80,7 +80,39 @@ class WorkflowContract(unittest.TestCase):
         for name, job in workflow()["jobs"].items():
             # Only the jobs that build nothing may use another runner, and it falls back to the caller's.
             expected = "${{ inputs.support-runs-on || inputs.runs-on }}" if name in ("detect", "affected-tests") else "${{ inputs.runs-on }}"
+            # The test job may run prebuilt tests, which need less than a build does; it falls back to the caller's runner too.
+            expected = "${{ inputs.test-runs-on || inputs.runs-on }}" if name == "test" else expected
             self.assertEqual(job["runs-on"], expected, name)
+
+    def test_prebuilt_tests_and_shards_are_opt_in_so_a_caller_that_omits_them_keeps_one_building_job(self):
+        document = workflow()
+        inputs = triggers(document)["workflow_call"]["inputs"]
+        self.assertEqual(inputs["prebuilt-artifact"]["default"], "")
+        self.assertEqual(inputs["test-shards"]["default"], 1)
+        self.assertEqual(inputs["test-runs-on"]["default"], "")
+        test = document["jobs"]["test"]
+        self.assertEqual(test["strategy"], {"fail-fast": False, "matrix": {"shard": "${{ fromJson(needs.detect.outputs.shards) }}"}},
+                         "A failing shard never cancels the others: each runs classes no other shard runs")
+        self.assertTrue(test["name"].startswith("Test${{ inputs.test-shards > 1 && "), "One shard keeps the job name callers know")
+        self.assertEqual(document["jobs"]["detect"]["outputs"]["shards"], "${{ steps.shards.outputs.shards }}")
+
+    def test_prebuilt_tests_download_the_artifact_outside_the_workspace_and_restore_no_caches(self):
+        steps = workflow()["jobs"]["test"]["steps"]
+        names = [step.get("name", step.get("uses", "")) for step in steps]
+        download = next(step for step in steps if step.get("name") == "Download the prebuilt test projects")
+        self.assertEqual(download["if"], "inputs.prebuilt-artifact != ''")
+        self.assertEqual(download["with"], {"name": "${{ inputs.prebuilt-artifact }}", "path": "${{ runner.temp }}/prebuilt"})
+        self.assertLess(names.index("Download the prebuilt test projects"), names.index("Prepare the build"), "The prepare command puts the output in place")
+        prepare = next(step for step in steps if step.get("name") == "Prepare the build")
+        self.assertEqual(prepare["env"]["PREBUILT_DIRECTORY"], "${{ inputs.prebuilt-artifact != '' && format('{0}/prebuilt', runner.temp) || '' }}")
+        nuget = next(step for step in steps if step.get("uses", "").split(" ")[0].endswith("/dotnet-cache"))
+        self.assertEqual(nuget["if"], "inputs.prebuilt-artifact == ''")
+        self.assertFalse([step for step in workflow()["jobs"]["merge"]["steps"] if "prebuilt" in json.dumps(step)], "The merge job always builds, under the collector")
+
+    def test_the_test_job_reports_its_peak_memory_so_a_smaller_runner_can_be_judged(self):
+        steps = workflow()["jobs"]["test"]["steps"]
+        self.assertEqual(steps[-1]["name"], "Report the container's peak memory")
+        self.assertEqual(steps[-1]["if"], "always()")
 
     def test_third_party_actions_are_pinned_by_full_sha(self):
         for name, step in all_steps(workflow()):
@@ -130,7 +162,7 @@ class WorkflowContract(unittest.TestCase):
         test_steps = document["jobs"]["test"]["steps"]
         names = [step.get("name", step.get("uses", "")) for step in test_steps]
         restore = next(step for step in test_steps if step.get("name") == "Restore the build cache")
-        self.assertEqual(restore["if"], "inputs.build-cache")
+        self.assertEqual(restore["if"], "inputs.build-cache && inputs.prebuilt-artifact == ''", "Prebuilt tests compile nothing")
         self.assertEqual(restore["uses"].split(" ")[0], "./.github/actions/build-cache", "The repository's own action, never one from the pinned workflows checkout")
         self.assertEqual(restore["with"], {"mode": "restore", "flavor": "${{ inputs.build-cache-flavor }}"})
         index = names.index("Restore the build cache")
@@ -389,12 +421,14 @@ esac
             "SELECT_REPORT": json.dumps({"runEverything": False, "projects": [project("all")]}),
             "RUN_REPORT": json.dumps({"runEverything": True, "projects": [project("all")]}),
             "PROJECTS_EXIT": "0", "PROJECTS_REPORT": "[]",
+            "PREBUILT": "false", "SHARD": "1", "SHARDS": "1",
         }
         jobs = workflow()["jobs"]
         self.detect = next(s["run"] for s in jobs["detect"]["steps"] if s.get("id") == "select")
         self.run_tests = next(s["run"] for s in jobs["test"]["steps"] if s.get("name") == "Select and run the tests")
         self.merge = next(s["run"] for s in jobs["merge"]["steps"] if s.get("name") == "Run every test with coverage attribution")
         self.aggregate = jobs["affected-tests"]["steps"][0]["run"]
+        self.shards = next(s["run"] for s in jobs["detect"]["steps"] if s.get("id") == "shards")
 
     def git(self, *args):
         return subprocess.check_output(["git", *args], cwd=self.repo, text=True).strip()
@@ -423,6 +457,33 @@ esac
                 self.assertEqual(args[:6], ["affected", "run", "--mode", "pr", "--level", "project"])
                 self.assertEqual(args[args.index("--from") + 1], base)
                 self.assertNotIn("--run-all", args)
+
+    def test_one_job_builds_and_runs_everything_unless_the_caller_asks_otherwise(self):
+        args = self.run_step(self.run_tests)
+        self.assertNotIn("--no-build", args)
+        self.assertNotIn("--shard", args)
+
+    def test_prebuilt_tests_run_without_building_and_a_shard_runs_its_part(self):
+        args = self.run_step(self.run_tests, PREBUILT="true", SHARD="3", SHARDS="4")
+        self.assertIn("--no-build", args)
+        self.assertEqual(args[args.index("--shard") + 1], "3/4")
+        self.assertNotIn("--shard", self.run_step(self.run_tests, PREBUILT="true"))
+        self.assertNotIn("--no-build", self.run_step(self.run_tests, SHARD="1", SHARDS="2"))
+
+    def test_a_job_that_cannot_tell_its_shard_fails_instead_of_running_everything_or_nothing(self):
+        for shard, shards in (("", "4"), ("x", "4"), ("1", "four")):
+            with self.subTest(shard=shard, shards=shards):
+                self.assertEqual(self.run_step(self.run_tests, expected=1, SHARD=shard, SHARDS=shards), [])
+
+    def test_the_shards_are_listed_for_the_matrix_and_a_count_outside_1_to_32_is_refused(self):
+        for count, expected in (("1", "shards=[1]\n"), ("4", "shards=[1,2,3,4]\n")):
+            with self.subTest(count=count):
+                self.run_step(self.shards, SHARDS=count)
+                self.assertEqual(self.output.read_text(), expected)
+        for count in ("0", "33", "2.5", "", "-1", "two"):
+            with self.subTest(count=count):
+                self.run_step(self.shards, expected=1, SHARDS=count)
+                self.assertEqual(self.output.read_text(), "")
 
     def test_unknown_base_or_failed_detection_cannot_skip_work(self):
         for overrides in ({"EVENT_BASE_SHA": ""}, {"EVENT_BASE_SHA": "f" * 40},

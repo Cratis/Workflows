@@ -63,6 +63,18 @@ on:
         description: Passed to the repository's build cache action as its flavor input, to tell this build apart from the repository's other builds of the same projects. Ignored unless build-cache is true.
         type: string
         default: ""
+      prebuilt-artifact:
+        description: Name of an artifact of this workflow run that holds the already built test projects, uploaded by a job of the caller that this workflow needs. When set, the test job compiles and restores nothing. It downloads the artifact to the folder named by PREBUILT_DIRECTORY, runs prepare-command, which puts the output where the build would have, and runs with --no-build. The NuGet cache and the build cache are not restored. The build must use this workflow's configuration and framework and the build arguments of .cratis/affected.json. Needs a CLI that has --no-build. The merge-time job always builds.
+        type: string
+        default: ""
+      test-shards:
+        description: How many jobs share the test run of a pull request or nightly run, 1 to 32. Every test class runs in exactly one of them. Needs a CLI that has --shard when above 1. Worth it with prebuilt-artifact; without it every shard builds.
+        type: number
+        default: 1
+      test-runs-on:
+        description: Runner label of the test job. Empty uses runs-on. A job that runs prebuilt tests needs less memory than one that compiles; the same rule for public repositories applies.
+        type: string
+        default: ""
       collector:
         description: Coverage collector for the merge-time run, dotnet-coverage or coverlet.
         type: string
@@ -133,7 +145,24 @@ jobs:
       run-tests: ${{ steps.select.outputs.run-tests }}
       base-sha: ${{ steps.select.outputs.base-sha }}
       merge-projects: ${{ steps.projects.outputs.projects }}
+      shards: ${{ steps.shards.outputs.shards }}
     steps:
+      - name: List the shards of the test job
+        id: shards
+        env:
+          SHARDS: ${{ inputs.test-shards }}
+        run: |
+          set -euo pipefail
+          if [[ ! "$SHARDS" =~ ^[0-9]+$ ]] || [ "$SHARDS" -lt 1 ] || [ "$SHARDS" -gt 32 ]; then
+            echo "::error title=affected-tests::test-shards must be a whole number from 1 to 32, got '$SHARDS'"
+            exit 1
+          fi
+          list=""
+          for ((shard = 1; shard <= SHARDS; shard++)); do
+            list="${list:+$list,}$shard"
+          done
+          echo "shards=[$list]" >> "$GITHUB_OUTPUT"
+
       - name: Resolve the mode
         id: mode
         env:
@@ -255,10 +284,15 @@ jobs:
           done
 
   test:
-    name: Test
+    name: Test${{ inputs.test-shards > 1 && format(' ({0}/{1})', matrix.shard, inputs.test-shards) || '' }}
     needs: detect
     if: needs.detect.outputs.run-tests == 'true' && needs.detect.outputs.mode != 'merge'
-    runs-on: ${{ inputs.runs-on }}
+    # One job unless the caller asks for shards. A shard that fails never stops the others: each runs classes no other runs.
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: ${{ fromJson(needs.detect.outputs.shards) }}
+    runs-on: ${{ inputs.test-runs-on || inputs.runs-on }}
     timeout-minutes: 120
     permissions:
       contents: read
@@ -291,7 +325,9 @@ jobs:
           version: ${{ inputs.cli-version }}
           sdk-version: ${{ steps.setup-dotnet.outputs.dotnet-version }}
 
+      # Prebuilt tests restore and compile nothing, so they need neither the packages nor a build cache.
       - uses: ./.cratis-workflows/.github/actions/dotnet-cache # zizmor: ignore[self-repository] a different repository, checked out at the trusted ref
+        if: inputs.prebuilt-artifact == ''
 
       - name: Setup node
         if: inputs.node-version != ''
@@ -303,21 +339,34 @@ jobs:
       # The repository's own action, from the checked out head: the same trust as prepare-command. It runs after Node is set up, because
       # making a restored build current for a fresh checkout is a script, and before the build, so the build finds it.
       - name: Restore the build cache
-        if: inputs.build-cache
+        if: inputs.build-cache && inputs.prebuilt-artifact == ''
         uses: ./.github/actions/build-cache # zizmor: ignore[self-repository] the caller's own action, run as prepare-command is
         with:
           mode: restore
           flavor: ${{ inputs.build-cache-flavor }}
+
+      # Built by a job of the caller in this run, from the same commit: the same trust as building it here. It lands outside the
+      # workspace; the caller's prepare-command decides what goes where.
+      - name: Download the prebuilt test projects
+        if: inputs.prebuilt-artifact != ''
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: ${{ inputs.prebuilt-artifact }}
+          path: ${{ runner.temp }}/prebuilt
 
       - name: Prepare the build
         if: inputs.prepare-command != ''
         env:
           PREPARE_COMMAND: ${{ inputs.prepare-command }}
           GITHUB_TOKEN: ${{ github.token }}
+          PREBUILT_DIRECTORY: ${{ inputs.prebuilt-artifact != '' && format('{0}/prebuilt', runner.temp) || '' }}
         run: bash -euo pipefail -c "$PREPARE_COMMAND"
 
       - name: Select and run the tests
         env:
+          PREBUILT: ${{ inputs.prebuilt-artifact != '' }}
+          SHARD: ${{ matrix.shard }}
+          SHARDS: ${{ inputs.test-shards }}
           MODE: ${{ needs.detect.outputs.mode }}
           CLI_PATH: ${{ steps.cli.outputs.path }}
           SCRIPTS: ${{ github.workspace }}/.cratis-workflows/.github/scripts
@@ -347,6 +396,16 @@ jobs:
           if [ "$FORCE_ALL" = true ]; then
             args+=(--run-all)
           fi
+          if [ "${PREBUILT:-false}" = true ]; then
+            args+=(--no-build)
+          fi
+          if [ "${SHARDS:-1}" != 1 ]; then
+            if [[ ! "${SHARD:-}" =~ ^[0-9]+$ ]] || [[ ! "$SHARDS" =~ ^[0-9]+$ ]]; then
+              echo "::error title=affected-tests::cannot tell which shard this job is ('${SHARD:-}' of '$SHARDS')"
+              exit 1
+            fi
+            args+=(--shard "$SHARD/$SHARDS")
+          fi
           report="$RUNNER_TEMP/affected-report/selection.json"
           rm -f -- "$report"
           "$CLI_PATH/cratis" affected run "${args[@]}"
@@ -356,12 +415,20 @@ jobs:
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: affected-tests-${{ github.run_id }}-${{ github.run_attempt }}
+          name: affected-tests-${{ github.run_id }}-${{ github.run_attempt }}${{ inputs.test-shards > 1 && format('-shard-{0}', matrix.shard) || '' }}
           path: |
             ${{ runner.temp }}/affected-report
             ${{ runner.temp }}/affected-results
           if-no-files-found: ignore
           retention-days: 14
+
+      # Shows whether the test runner's memory limit fits this job. The figures cover the whole container and include file cache.
+      - name: Report the container's peak memory
+        if: always()
+        run: |
+          for file in memory.max memory.peak memory.events; do
+            echo "$file: $(cat "/sys/fs/cgroup/$file" 2>/dev/null | tr '\n' ' ' || true)"
+          done
 
   merge:
     name: Test everything and update the coverage maps${{ matrix.project && format(' ({0})', matrix.project) || '' }}
