@@ -836,6 +836,12 @@ silently skip tests in one repository only.
 The workflow always ends in one aggregator job named `Affected tests` (`if: always()`, checking every `needs.*.result`).
 Require that check, never the individual jobs, so a skipped job cannot hang a required check.
 
+A repository that already builds its test projects in another job can hand that build over instead of building twice:
+that job uploads the output as an artifact, the caller sets `prebuilt-artifact` and `needs` the job, and the tests run
+from it. With `test-shards` the run is then split over several jobs that each run a part, on a runner sized for running
+tests (`test-runs-on`), while only the one build job needs a runner sized for compiling. With more than one shard the
+test jobs are named `Test (1/4)` and so on, and each uploads its own results artifact.
+
 Every job, the aggregator included, runs on a runner the caller chooses: a called workflow's jobs bill the caller, so a
 private repository keeps the whole workflow on its self-hosted runners. Only the `merge` job writes; every other job declares
 `contents: read`. The caller still grants `contents: write`, because GitHub checks a called job's permissions against
@@ -853,6 +859,9 @@ the caller's even when the job never runs, but the pull request and nightly jobs
 | `global-json-file`, `dotnet-version` | `global.json`, empty | The SDK configuration path (which may be nested) and any extra SDKs, one per line. `setup-dotnet` provisions the SDKs in the runner's temp directory and its version output pins the isolated CLI install. |
 | `node-version`, `prepare-command` | empty, empty | Installs Node.js and runs shell commands in the repository root before the build, for builds that embed generated assets or need a package source. `GITHUB_TOKEN` is set, and the commands may append to `GITHUB_ENV`. The command is the repository's own code, run on the checked out head. |
 | `build-cache`, `build-cache-flavor` | `false`, empty | Runs the repository's own composite action at `.github/actions/build-cache` with `mode: restore` and `flavor: <build-cache-flavor>` before the build, so a pull request recompiles only what it changed. The action owns what is cached and how a restored build is made current for a fresh checkout (build tools compare file timestamps, so a fresh checkout otherwise rebuilds everything); the workflow only gives it a place in the job. Off by default, and a repository without the action must leave it off. Runs the repository's code on the checked out head, like `prepare-command`. |
+| `prebuilt-artifact` | empty | Name of an artifact of the same workflow run that holds the already built test projects, uploaded by a job of the caller that this workflow `needs`. The test job then compiles and restores nothing: it downloads the artifact to the folder named by `PREBUILT_DIRECTORY`, runs `prepare-command`, which puts the output where the build would have, and runs `cratis affected run --no-build`. The NuGet cache and the build cache are not restored. Build with this workflow's `configuration` and `framework` and the `buildArguments` of `.cratis/affected.json`. Needs `Cratis.Cli` 3.196.0 or later. The merge-time job always builds. |
+| `test-shards` | `1` | How many jobs share the test run of a pull request or nightly run, 1 to 32. Every test class runs in exactly one of them, chosen by a hash of its name, so a slow project spreads over all shards without weights. Needs `Cratis.Cli` 3.196.0 or later when above 1. Use it with `prebuilt-artifact`; without it every shard builds. |
+| `test-runs-on` | empty | Runner label of the test job. Empty uses `runs-on`. A job that runs prebuilt tests needs far less memory than one that compiles, so it can take a smaller runner; the test job prints its peak memory. The same rule for public repositories applies. |
 | `base-ref` | pull request base | By default PR selection uses the event's base commit. Set this branch, with `mode: pr`, to trial selection from a push. If the base commit is unavailable, run all tests. |
 | `map-branch` | default branch | Branch the merge-time run pushes the maps to. Set it to a feature branch to trial a merge-time run without touching the default branch. |
 | `split-merge` | `false` | Runs the merge-time job once per test project, in parallel, each committing its own maps; sibling map commits do not count as the branch moving. Needs a CLI with `affected projects` and `--projects`. One job for a large repository exceeds the job limit. |
