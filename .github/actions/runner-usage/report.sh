@@ -2,7 +2,8 @@
 # Copyright (c) Cratis. All rights reserved.
 # Licensed under the MIT license. See LICENSE file in the project root for full license information.
 #
-# Reports what the job used of its runner: peak memory against the limit, how often the limit was hit, and CPU time.
+# Reports what the job used of its runner: peak memory against the limit, how long the job stalled waiting for memory,
+# and CPU time.
 # Reads the container's own cgroup (v2) files and nothing else. Never fails the job.
 set -uo pipefail
 
@@ -20,7 +21,7 @@ gib() { awk -v bytes="$1" 'BEGIN { printf "%.1f", bytes / 1073741824 }'; }
 
 if [[ ! -r "$cgroup/memory.peak" ]]; then
     echo "Runner usage: no cgroup v2 memory accounting here, nothing to report."
-    printf 'peak-bytes=\nlimit-bytes=\nlimit-hits=\n' >> "$output"
+    printf 'peak-bytes=\nlimit-bytes=\nlimit-hits=\nstalled-seconds=\n' >> "$output"
     exit 0
 fi
 
@@ -31,10 +32,19 @@ kills="$(field memory.events oom_kill)"
 cpu_seconds="$(awk -v usec="$(field cpu.stat usage_usec)" 'BEGIN { printf "%.0f", usec / 1000000 }')"
 throttled="$(field cpu.stat nr_throttled)"
 
+# Pressure stall information: the time tasks waited for memory. "some" is at least one task waiting, "full" is every task
+# waiting at once, which is time the job made no progress at all. Absent on kernels without it.
+stall() { # stall <some|full>: whole seconds, or empty without pressure accounting.
+    [[ -r "$cgroup/memory.pressure" ]] || return 0
+    awk -v kind="$1" '$1 == kind { for (i = 2; i <= NF; i++) if ($i ~ /^total=/) { sub(/^total=/, "", $i); printf "%.0f", $i / 1000000 } }' "$cgroup/memory.pressure" 2>/dev/null
+}
+stalled="$(stall some)"
+stalled_fully="$(stall full)"
+
 [[ "$peak" =~ ^[0-9]+$ ]] || peak=0
 [[ "$limit" =~ ^[0-9]+$ ]] || limit=""
 
-printf 'peak-bytes=%s\nlimit-bytes=%s\nlimit-hits=%s\n' "$peak" "$limit" "$hits" >> "$output"
+printf 'peak-bytes=%s\nlimit-bytes=%s\nlimit-hits=%s\nstalled-seconds=%s\n' "$peak" "$limit" "$hits" "$stalled" >> "$output"
 
 if [[ -z "$limit" ]]; then
     line="Runner usage: memory peak $(gib "$peak") GiB (no limit), CPU ${cpu_seconds}s."
@@ -44,15 +54,18 @@ if [[ -z "$limit" ]]; then
 fi
 
 percent="$(awk -v peak="$peak" -v limit="$limit" 'BEGIN { printf "%.0f", 100 * peak / limit }')"
-line="Runner usage: memory peak $(gib "$peak") of $(gib "$limit") GiB (${percent}%), limit hit ${hits} times, killed ${kills} times; CPU ${cpu_seconds}s, throttled ${throttled} times."
+waited="not measured here"
+[[ -n "$stalled" ]] && waited="${stalled}s (${stalled_fully:-0}s with every task waiting)"
+line="Runner usage: memory peak $(gib "$peak") of $(gib "$limit") GiB (${percent}%), limit hit ${hits} times, killed ${kills} times, waited for memory ${waited}; CPU ${cpu_seconds}s, throttled ${throttled} times."
 echo "$line"
 echo "$line" >> "$summary"
 
 [[ "$annotate" == true ]] || exit 0
 
-# The peak counts page cache, which the kernel gives back under pressure: a job at its limit is slowed before it is killed.
-if (( kills > 0 || hits >= 100 )); then
-    echo "::warning::This job ran at its runner's memory limit ($(gib "$limit") GiB, hit ${hits} times, killed ${kills} times). It is slower than it needs to be; move it up a runner size."
+# The peak counts page cache, which the kernel gives back for nothing: a job that writes many files reaches its limit
+# without being short of memory. What costs time is waiting for memory, so that is what the warning is raised on.
+if (( kills > 0 || ${stalled:-0} >= 30 )); then
+    echo "::warning::This job was short of memory on its $(gib "$limit") GiB runner: it waited ${stalled:-0}s for memory and was killed ${kills} times. Move it up a runner size."
     exit 0
 fi
 
