@@ -53,6 +53,7 @@ class WorkflowContract(unittest.TestCase):
 
     def test_the_support_runner_is_empty_by_default_so_a_caller_that_omits_it_keeps_one_runner(self):
         self.assertEqual(triggers(workflow())["workflow_call"]["inputs"]["support-runs-on"]["default"], "")
+        self.assertEqual(triggers(workflow())["workflow_call"]["inputs"]["aggregate-runs-on"]["default"], "")
 
     def test_every_job_has_a_timeout(self):
         for name, job in workflow()["jobs"].items():
@@ -82,6 +83,8 @@ class WorkflowContract(unittest.TestCase):
             expected = "${{ inputs.support-runs-on || inputs.runs-on }}" if name in ("detect", "affected-tests") else "${{ inputs.runs-on }}"
             # The test job may run prebuilt tests, which need less than a build does; it falls back to the caller's runner too.
             expected = "${{ inputs.test-runs-on || inputs.runs-on }}" if name == "test" else expected
+            # The aggregator checks out nothing, so a caller may give it the lightest runner of all.
+            expected = "${{ inputs.aggregate-runs-on || inputs.support-runs-on || inputs.runs-on }}" if name == "affected-tests" else expected
             self.assertEqual(job["runs-on"], expected, name)
 
     def test_prebuilt_tests_and_shards_are_opt_in_so_a_caller_that_omits_them_keeps_one_building_job(self):
@@ -113,6 +116,12 @@ class WorkflowContract(unittest.TestCase):
         steps = workflow()["jobs"]["test"]["steps"]
         self.assertEqual(steps[-1]["name"], "Report the container's peak memory")
         self.assertEqual(steps[-1]["if"], "always()")
+        # The aggregator checks out nothing, so it prints the figures itself.
+        for job in ["detect", "test"]:
+            report = [step for step in workflow()["jobs"][job]["steps"] if step.get("name") == "Report the container's peak memory"]
+            self.assertEqual(len(report), 1, job)
+            self.assertEqual(report[0]["uses"].split(" ")[0], "./.cratis-workflows/.github/actions/runner-usage", job)
+            self.assertEqual(report[0]["if"], "always()", job)
 
     def test_third_party_actions_are_pinned_by_full_sha(self):
         for name, step in all_steps(workflow()):

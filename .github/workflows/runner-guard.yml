@@ -66,6 +66,8 @@ jobs:
             echo ""
             echo "Use: runs-on: \${{ vars.RUNNER_FORCE || 'cratis-arc' }} (builds, specs, deploys)"
             echo " or: runs-on: \${{ vars.RUNNER_GATE || 'cratis-arc-small' }} (light guards - script and API checks, no Docker or real build)"
+            echo " or a sized runner for a job that compiles nothing: runs-on: \${{ vars.RUNNER_FORCE || 'cratis-arc-4g' }}"
+            echo "    cratis-arc-2g, cratis-arc-4g and cratis-arc-6g hold that many GiB; pick the smallest the job's measured peak fits."
             echo "If the runners are down, set the repository variable - do not edit workflows."
             exit 1
           fi

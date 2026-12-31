@@ -23,6 +23,10 @@ on:
         description: Runner label of the two jobs that build nothing, change detection and the aggregator. Empty uses runs-on; the same rule for public repositories applies.
         type: string
         default: ""
+      aggregate-runs-on:
+        description: Runner label of the aggregator alone, which checks out nothing and only reads the other jobs' results. Empty uses support-runs-on, then runs-on. The lightest runner is enough.
+        type: string
+        default: ""
       mode:
         description: auto derives the mode from the event; or force pr, merge or nightly.
         type: string
@@ -276,12 +280,10 @@ jobs:
           echo "Merge-time projects: $projects"
 
       # Shows whether the support runner's memory limit fits this job. The figures cover the whole container and include file cache.
+      # Says when the job ran at its runner's memory limit, or would fit a smaller runner size.
       - name: Report the container's peak memory
         if: always()
-        run: |
-          for file in memory.max memory.peak memory.events; do
-            echo "$file: $(cat "/sys/fs/cgroup/$file" 2>/dev/null | tr '\n' ' ' || true)"
-          done
+        uses: ./.cratis-workflows/.github/actions/runner-usage # zizmor: ignore[self-repository] a different repository, checked out at the trusted ref
 
   test:
     name: Test${{ inputs.test-shards > 1 && format(' ({0}/{1})', matrix.shard, inputs.test-shards) || '' }}
@@ -423,12 +425,10 @@ jobs:
           retention-days: 14
 
       # Shows whether the test runner's memory limit fits this job. The figures cover the whole container and include file cache.
+      # Says when the job ran at its runner's memory limit, or would fit a smaller runner size.
       - name: Report the container's peak memory
         if: always()
-        run: |
-          for file in memory.max memory.peak memory.events; do
-            echo "$file: $(cat "/sys/fs/cgroup/$file" 2>/dev/null | tr '\n' ' ' || true)"
-          done
+        uses: ./.cratis-workflows/.github/actions/runner-usage # zizmor: ignore[self-repository] a different repository, checked out at the trusted ref
 
   merge:
     name: Test everything and update the coverage maps${{ matrix.project && format(' ({0})', matrix.project) || '' }}
@@ -554,7 +554,7 @@ jobs:
     name: Affected tests
     if: always()
     needs: [detect, test, merge]
-    runs-on: ${{ inputs.support-runs-on || inputs.runs-on }}
+    runs-on: ${{ inputs.aggregate-runs-on || inputs.support-runs-on || inputs.runs-on }}
     timeout-minutes: 5
     permissions:
       contents: read
