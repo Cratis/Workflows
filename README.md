@@ -835,23 +835,33 @@ A workflow names the size and keeps the emergency switch, so a repository variab
 runs-on: ${{ vars.RUNNER_FORCE || 'cratis-arc-4g' }}
 ```
 
-Choose the size from a measurement, not from the job's name, and leave a quarter of it free. A job at its memory limit is not killed at once: the kernel reclaims page cache first, so the job gets slower before it fails.
+Choose the size from a measurement, not from the job's name, and leave a quarter of it free.
 
 ### `runner-usage`
 
-Add it as the last step of a job to get the measurement. It prints the job's peak memory against the runner's limit and how often the limit was hit, writes the same line to the job summary, raises a warning when the job ran at its limit, and a notice when it fits a smaller size.
+Add it as the last step of a job to get the measurement. It prints one line, to the log and the job summary:
+
+```text
+Runner usage: memory peak 3.4 of 4.0 GiB (85%), limit hit 0 times, killed 0 times, waited for memory 2s (0s with every task waiting); CPU 106s, throttled 6 times.
+```
 
 ```yaml
 - uses: Cratis/Workflows/.github/actions/runner-usage@main
   if: always()
 ```
 
+Read it this way:
+
+- **Waited for memory** is what tells you the runner is too small: the seconds tasks stood still until memory was freed. At 30 seconds or more, or when the job was killed, the action raises a warning to move the job up a size.
+- **Peak** and **limit hit** count page cache, which the kernel gives back for nothing. A job that writes many files, such as a build, fills its limit and hits it thousands of times without being short of memory. On their own they are not a reason to move a job up.
+- A peak that leaves a quarter of a smaller size free raises a notice naming that size. The peak is an upper bound, so this direction is safe.
+
 | Input | Default | |
 |---|---|---|
 | `sizes` | `2,4,6,10` | Runner memory sizes with Docker on offer, in GiB, smallest first |
 | `annotate` | `true` | `false` prints the line without the warning or notice |
 
-Outputs: `peak-bytes`, `limit-bytes` (empty without a limit) and `limit-hits`. It reads the job container's own cgroup files, needs no token and never fails the job; on a runner without cgroup v2 it reports nothing. The peak counts page cache, so it is an upper bound on what the job needs. `affected-tests.yml` calls it in its detection and test jobs.
+Outputs: `peak-bytes`, `limit-bytes` (empty without a limit), `limit-hits` and `stalled-seconds` (empty where the kernel does not measure pressure, which the line then says). It reads the job container's own cgroup files, needs no token and never fails the job; on a runner without cgroup v2 it reports nothing. `affected-tests.yml` calls it in its detection and test jobs.
 
 `verify-runner-usage.yml` runs `.github/scripts/tests/runner-usage.test.py` and the action itself.
 
