@@ -53,6 +53,7 @@ class WorkflowContract(unittest.TestCase):
 
     def test_the_support_runner_is_empty_by_default_so_a_caller_that_omits_it_keeps_one_runner(self):
         self.assertEqual(triggers(workflow())["workflow_call"]["inputs"]["support-runs-on"]["default"], "")
+        self.assertEqual(triggers(workflow())["workflow_call"]["inputs"]["aggregate-runs-on"]["default"], "")
 
     def test_every_job_has_a_timeout(self):
         for name, job in workflow()["jobs"].items():
@@ -82,6 +83,8 @@ class WorkflowContract(unittest.TestCase):
             expected = "${{ inputs.support-runs-on || inputs.runs-on }}" if name in ("detect", "affected-tests") else "${{ inputs.runs-on }}"
             # The test job may run prebuilt tests, which need less than a build does; it falls back to the caller's runner too.
             expected = "${{ inputs.test-runs-on || inputs.runs-on }}" if name == "test" else expected
+            # The aggregator checks out nothing, so a caller may give it the lightest runner of all.
+            expected = "${{ inputs.aggregate-runs-on || inputs.support-runs-on || inputs.runs-on }}" if name == "affected-tests" else expected
             self.assertEqual(job["runs-on"], expected, name)
 
     def test_prebuilt_tests_and_shards_are_opt_in_so_a_caller_that_omits_them_keeps_one_building_job(self):

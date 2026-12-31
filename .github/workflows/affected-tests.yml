@@ -23,6 +23,10 @@ on:
         description: Runner label of the two jobs that build nothing, change detection and the aggregator. Empty uses runs-on; the same rule for public repositories applies.
         type: string
         default: ""
+      aggregate-runs-on:
+        description: Runner label of the aggregator alone, which checks out nothing and only reads the other jobs' results. Empty uses support-runs-on, then runs-on. The lightest runner is enough.
+        type: string
+        default: ""
       mode:
         description: auto derives the mode from the event; or force pr, merge or nightly.
         type: string
@@ -550,7 +554,7 @@ jobs:
     name: Affected tests
     if: always()
     needs: [detect, test, merge]
-    runs-on: ${{ inputs.support-runs-on || inputs.runs-on }}
+    runs-on: ${{ inputs.aggregate-runs-on || inputs.support-runs-on || inputs.runs-on }}
     timeout-minutes: 5
     permissions:
       contents: read

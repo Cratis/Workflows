@@ -890,6 +890,7 @@ the caller's even when the job never runs, but the pull request and nightly jobs
 | `cli-version` | required | Exact `Cratis.Cli` version providing `cratis affected`. The caller pins it, so a CLI release cannot change every repository at once. A range or `latest` is rejected. |
 | `runs-on` | `ubuntu-latest` | Runner label; private repositories use `cratis-arc`. **Never route the pull request jobs of a public repository to a self-hosted runner.** |
 | `support-runs-on` | empty | Runner label of the two jobs that build nothing: change detection and the aggregator. Set it to a smaller runner so they do not wait for a build runner. Empty uses `runs-on`, and the same rule for public repositories applies. |
+| `aggregate-runs-on` | empty | Runner label of the aggregator alone. It checks out nothing and only reads the other jobs' results, so the lightest runner is enough. Empty uses `support-runs-on`, then `runs-on`. |
 | `mode` | `auto` | `auto` derives the mode from the event; or force `pr`, `merge` or `nightly`. |
 | `level` | `test` | PR runs currently use project-level selection for both `test` and `project`. This can run more tests but needs no coverage maps. Merge and nightly modes still run everything. |
 | `configuration` | `Release` | Build configuration. |
