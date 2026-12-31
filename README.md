@@ -817,6 +817,44 @@ run-name: ${{ github.event.pull_request.title }}${{ contains(fromJSON('["edited"
 
 `verify-pr-code-run-gate.yml` runs `.github/scripts/tests/pr-code-run-gate.test.py` against a stubbed GitHub API.
 
+## Runner sizes
+
+Private repositories run on the organization's own runners, and a job should take the smallest runner it fits: a job that needs 2 GiB and holds a 10 GiB build runner keeps a build waiting. The size is in the label.
+
+| Label | Memory | Docker | For |
+|---|---|---|---|
+| `cratis-arc-small` | 1 GiB | no | Script and API guards |
+| `cratis-arc-2g` | 2 GiB | yes | Change detection, aggregators, architecture specs, documentation sites |
+| `cratis-arc-4g` | 4 GiB | yes | Integration specs, frontend lint, compile and specs, formatting checks |
+| `cratis-arc-6g` | 6 GiB | yes | Already-built backend spec shards |
+| `cratis-arc` | 10 GiB | yes | Anything that compiles a backend |
+
+A workflow names the size and keeps the emergency switch, so a repository variable can still move every job when the runners are down:
+
+```yaml
+runs-on: ${{ vars.RUNNER_FORCE || 'cratis-arc-4g' }}
+```
+
+Choose the size from a measurement, not from the job's name, and leave a quarter of it free. A job at its memory limit is not killed at once: the kernel reclaims page cache first, so the job gets slower before it fails.
+
+### `runner-usage`
+
+Add it as the last step of a job to get the measurement. It prints the job's peak memory against the runner's limit and how often the limit was hit, writes the same line to the job summary, raises a warning when the job ran at its limit, and a notice when it fits a smaller size.
+
+```yaml
+- uses: Cratis/Workflows/.github/actions/runner-usage@main
+  if: always()
+```
+
+| Input | Default | |
+|---|---|---|
+| `sizes` | `2,4,6,10` | Runner memory sizes with Docker on offer, in GiB, smallest first |
+| `annotate` | `true` | `false` prints the line without the warning or notice |
+
+Outputs: `peak-bytes`, `limit-bytes` (empty without a limit) and `limit-hits`. It reads the job container's own cgroup files, needs no token and never fails the job; on a runner without cgroup v2 it reports nothing. The peak counts page cache, so it is an upper bound on what the job needs. `affected-tests.yml` calls it in its detection and test jobs.
+
+`verify-runner-usage.yml` runs `.github/scripts/tests/runner-usage.test.py` and the action itself.
+
 ---
 
 ## Affected tests

@@ -276,12 +276,10 @@ jobs:
           echo "Merge-time projects: $projects"
 
       # Shows whether the support runner's memory limit fits this job. The figures cover the whole container and include file cache.
+      # Says when the job ran at its runner's memory limit, or would fit a smaller runner size.
       - name: Report the container's peak memory
         if: always()
-        run: |
-          for file in memory.max memory.peak memory.events; do
-            echo "$file: $(cat "/sys/fs/cgroup/$file" 2>/dev/null | tr '\n' ' ' || true)"
-          done
+        uses: ./.cratis-workflows/.github/actions/runner-usage # zizmor: ignore[self-repository] a different repository, checked out at the trusted ref
 
   test:
     name: Test${{ inputs.test-shards > 1 && format(' ({0}/{1})', matrix.shard, inputs.test-shards) || '' }}
@@ -423,12 +421,10 @@ jobs:
           retention-days: 14
 
       # Shows whether the test runner's memory limit fits this job. The figures cover the whole container and include file cache.
+      # Says when the job ran at its runner's memory limit, or would fit a smaller runner size.
       - name: Report the container's peak memory
         if: always()
-        run: |
-          for file in memory.max memory.peak memory.events; do
-            echo "$file: $(cat "/sys/fs/cgroup/$file" 2>/dev/null | tr '\n' ' ' || true)"
-          done
+        uses: ./.cratis-workflows/.github/actions/runner-usage # zizmor: ignore[self-repository] a different repository, checked out at the trusted ref
 
   merge:
     name: Test everything and update the coverage maps${{ matrix.project && format(' ({0})', matrix.project) || '' }}

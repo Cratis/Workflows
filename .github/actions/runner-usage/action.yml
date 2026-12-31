@@ -1,0 +1,38 @@
+# Copyright (c) Cratis. All rights reserved.
+# Licensed under the MIT license. See LICENSE file in the project root for full license information.
+# Caller contract: add it as the last step of a job, with `if: always()`. It reads the job container's own cgroup files,
+# needs no permissions and no token, and never fails the job. On a runner without cgroup v2 it reports nothing.
+name: Runner usage
+description: Reports the job's peak memory against its runner's limit, and says when the job would fit another runner size.
+
+inputs:
+  sizes:
+    description: Runner memory sizes with Docker on offer, in GiB, smallest first. Used to name a smaller size the job fits.
+    required: false
+    default: "2,4,6,10"
+  annotate:
+    description: "'true' to raise a warning when the job ran at its memory limit and a notice when it fits a smaller size."
+    required: false
+    default: "true"
+
+outputs:
+  peak-bytes:
+    description: Peak memory charged to the job's container, page cache included. Empty without cgroup v2.
+    value: ${{ steps.report.outputs.peak-bytes }}
+  limit-bytes:
+    description: The container's memory limit. Empty when there is none.
+    value: ${{ steps.report.outputs.limit-bytes }}
+  limit-hits:
+    description: How many times the container reached its memory limit and had to reclaim.
+    value: ${{ steps.report.outputs.limit-hits }}
+
+runs:
+  using: composite
+  steps:
+    - name: Report runner usage
+      id: report
+      shell: bash
+      env:
+        RUNNER_USAGE_SIZES: ${{ inputs.sizes }}
+        RUNNER_USAGE_ANNOTATE: ${{ inputs.annotate }}
+      run: bash "$GITHUB_ACTION_PATH/report.sh"

@@ -1,0 +1,46 @@
+# Copyright (c) Cratis. All rights reserved.
+# Licensed under the MIT license. See LICENSE file in the project root for full license information.
+name: Verify Runner Usage
+
+on:
+  pull_request:
+    paths:
+      - .github/actions/runner-usage/**
+      - .github/scripts/tests/runner-usage.test.py
+      - .github/workflows/verify-runner-usage.yml
+  push:
+    branches: [main]
+    paths:
+      - .github/actions/runner-usage/**
+      - .github/scripts/tests/runner-usage.test.py
+      - .github/workflows/verify-runner-usage.yml
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Check the action offline
+        run: python3 -B .github/scripts/tests/runner-usage.test.py
+      - name: Report this job's usage
+        id: usage
+        uses: ./.github/actions/runner-usage
+      - name: The action never fails the job, whatever the runner offers
+        env:
+          OUTCOME: ${{ steps.usage.outcome }}
+          PEAK: ${{ steps.usage.outputs.peak-bytes }}
+        run: |
+          set -euo pipefail
+          [[ "$OUTCOME" == success ]]
+          [[ -z "$PEAK" || "$PEAK" =~ ^[0-9]+$ ]]
+          echo "Checked 2 live action assertions"

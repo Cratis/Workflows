@@ -113,6 +113,12 @@ class WorkflowContract(unittest.TestCase):
         steps = workflow()["jobs"]["test"]["steps"]
         self.assertEqual(steps[-1]["name"], "Report the container's peak memory")
         self.assertEqual(steps[-1]["if"], "always()")
+        # The aggregator checks out nothing, so it prints the figures itself.
+        for job in ["detect", "test"]:
+            report = [step for step in workflow()["jobs"][job]["steps"] if step.get("name") == "Report the container's peak memory"]
+            self.assertEqual(len(report), 1, job)
+            self.assertEqual(report[0]["uses"].split(" ")[0], "./.cratis-workflows/.github/actions/runner-usage", job)
+            self.assertEqual(report[0]["if"], "always()", job)
 
     def test_third_party_actions_are_pinned_by_full_sha(self):
         for name, step in all_steps(workflow()):
