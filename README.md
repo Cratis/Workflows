@@ -875,6 +875,13 @@ otherwise build every project and run every test, including thousands of integra
 a fraction of them. One tested mechanism replaces per-repository selection scripts, so a selection mistake cannot
 silently skip tests in one repository only.
 
+A caller that builds before it tests can run detection beside its build instead of after it: call the workflow once
+with `detect-only: true` (it runs only change detection and exposes `mode`, `run-tests`, `base-sha`, `merge-projects`
+and `shards` as outputs), then call it again, needing the build and the detect call, with
+`selection: ${{ toJSON(needs.<detect-call>.outputs) }}`. The second call skips detection and uses that selection; an
+empty selection fails the run, so a failed detection never looks like "nothing to run". Callers that set neither input
+are unchanged.
+
 | Event | Mode | What runs |
 |---|---|---|
 | `pull_request` | `pr` | A change-detection job, then every test in the test projects the change can reach. A change that reaches none skips the test job. |

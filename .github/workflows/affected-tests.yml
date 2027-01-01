@@ -115,6 +115,30 @@ on:
         description: Cratis/Workflows ref providing the supporting scripts; never a pull request head ref.
         type: string
         default: main
+      detect-only:
+        description: Run only change detection and expose its result as outputs, so a caller can run it beside its build and pass the result to the call that runs the tests (see selection). The test, merge and aggregator jobs are skipped.
+        type: boolean
+        default: false
+      selection:
+        description: The outputs of an earlier detect-only call, as JSON (toJSON(needs.<call>.outputs)). When set, change detection is skipped and the jobs use this selection. Empty detects in this run.
+        type: string
+        default: ""
+    outputs:
+      mode:
+        description: The resolved mode (pr, merge or nightly), from change detection.
+        value: ${{ jobs.detect.outputs.mode }}
+      run-tests:
+        description: Whether any test project has to run.
+        value: ${{ jobs.detect.outputs.run-tests }}
+      base-sha:
+        description: The commit the change was measured against.
+        value: ${{ jobs.detect.outputs.base-sha }}
+      merge-projects:
+        description: The test projects of a merge-time run, as a JSON array.
+        value: ${{ jobs.detect.outputs.merge-projects }}
+      shards:
+        description: The shard numbers of the test job, as a JSON array.
+        value: ${{ jobs.detect.outputs.shards }}
     secrets:
       map-token:
         description: Token that may push to the default branch, for repositories whose branch protection needs a bypass identity. Falls back to the workflow token.
@@ -127,7 +151,7 @@ permissions:
 # A pull request run is superseded by the next push to it. A merge-time run is never cancelled, and a pending one may be
 # replaced by a newer one: every merge-time run rebuilds all the maps for the newest commit, so a replaced run loses nothing.
 concurrency:
-  group: affected-tests-${{ github.workflow }}-${{ github.ref }}
+  group: affected-tests-${{ github.workflow }}-${{ github.ref }}${{ inputs.detect-only && '-detect' || '' }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
@@ -139,6 +163,7 @@ jobs:
   # merge job even when it never runs it, and a job without its own permissions would inherit that write access.
   detect:
     name: Detect affected projects
+    if: inputs.selection == ''
     runs-on: ${{ inputs.support-runs-on || inputs.runs-on }}
     timeout-minutes: 30
     permissions:
@@ -288,12 +313,16 @@ jobs:
   test:
     name: Test${{ inputs.test-shards > 1 && format(' ({0}/{1})', matrix.shard, inputs.test-shards) || '' }}
     needs: detect
-    if: needs.detect.outputs.run-tests == 'true' && needs.detect.outputs.mode != 'merge'
+    # A skipped detect is not a failed one: the selection then comes from the caller (the selection input).
+    if: >-
+      !cancelled() && !inputs.detect-only && needs.detect.result != 'failure'
+      && (needs.detect.outputs.run-tests || fromJSON(inputs.selection || '{}').run-tests) == 'true'
+      && (needs.detect.outputs.mode || fromJSON(inputs.selection || '{}').mode) != 'merge'
     # One job unless the caller asks for shards. A shard that fails never stops the others: each runs classes no other runs.
     strategy:
       fail-fast: false
       matrix:
-        shard: ${{ fromJson(needs.detect.outputs.shards) }}
+        shard: ${{ fromJson(needs.detect.outputs.shards || fromJSON(inputs.selection || '{}').shards) }}
     runs-on: ${{ inputs.test-runs-on || inputs.runs-on }}
     timeout-minutes: 120
     permissions:
@@ -369,10 +398,10 @@ jobs:
           PREBUILT: ${{ inputs.prebuilt-artifact != '' }}
           SHARD: ${{ matrix.shard }}
           SHARDS: ${{ inputs.test-shards }}
-          MODE: ${{ needs.detect.outputs.mode }}
+          MODE: ${{ needs.detect.outputs.mode || fromJSON(inputs.selection || '{}').mode }}
           CLI_PATH: ${{ steps.cli.outputs.path }}
           SCRIPTS: ${{ github.workspace }}/.cratis-workflows/.github/scripts
-          BASE_SHA: ${{ needs.detect.outputs.base-sha }}
+          BASE_SHA: ${{ needs.detect.outputs.base-sha || fromJSON(inputs.selection || '{}').base-sha }}
           LEVEL: ${{ inputs.level }}
           CONFIGURATION: ${{ inputs.configuration }}
           FRAMEWORK: ${{ inputs.framework }}
@@ -433,11 +462,13 @@ jobs:
   merge:
     name: Test everything and update the coverage maps${{ matrix.project && format(' ({0})', matrix.project) || '' }}
     needs: detect
-    if: needs.detect.outputs.mode == 'merge'
+    if: >-
+      !cancelled() && !inputs.detect-only && needs.detect.result != 'failure'
+      && (needs.detect.outputs.mode || fromJSON(inputs.selection || '{}').mode) == 'merge'
     strategy:
       fail-fast: false
       matrix:
-        project: ${{ fromJSON(needs.detect.outputs.merge-projects) }}
+        project: ${{ fromJSON(needs.detect.outputs.merge-projects || fromJSON(inputs.selection || '{}').merge-projects) }}
     runs-on: ${{ inputs.runs-on }}
     timeout-minutes: ${{ inputs.merge-timeout-minutes }}
     permissions:
@@ -552,7 +583,7 @@ jobs:
   # runner like every other job: a called workflow's jobs bill the caller, and a private caller must not get a hosted job.
   affected-tests:
     name: Affected tests
-    if: always()
+    if: always() && !inputs.detect-only
     needs: [detect, test, merge]
     runs-on: ${{ inputs.aggregate-runs-on || inputs.support-runs-on || inputs.runs-on }}
     timeout-minutes: 5
@@ -563,8 +594,15 @@ jobs:
       - name: Check every job
         env:
           RESULTS: ${{ join(needs.*.result, ' ') }}
+          SELECTION: ${{ inputs.selection }}
+          SELECTED_MODE: ${{ fromJSON(inputs.selection || '{}').mode }}
         run: |
           set -euo pipefail
+          # A selection from the caller that names no mode is an empty detect result, and tests skipped on it would look like a pass.
+          if [ -n "$SELECTION" ] && [ -z "$SELECTED_MODE" ]; then
+            echo "::error title=affected-tests::the selection input carries no mode; the detect-only call it came from produced nothing"
+            exit 1
+          fi
           echo "Job results: $RESULTS"
           for result in $RESULTS; do
             if [ "$result" != success ] && [ "$result" != skipped ]; then

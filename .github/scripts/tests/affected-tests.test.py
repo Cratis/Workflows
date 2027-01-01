@@ -94,7 +94,7 @@ class WorkflowContract(unittest.TestCase):
         self.assertEqual(inputs["test-shards"]["default"], 1)
         self.assertEqual(inputs["test-runs-on"]["default"], "")
         test = document["jobs"]["test"]
-        self.assertEqual(test["strategy"], {"fail-fast": False, "matrix": {"shard": "${{ fromJson(needs.detect.outputs.shards) }}"}},
+        self.assertEqual(test["strategy"], {"fail-fast": False, "matrix": {"shard": "${{ fromJson(needs.detect.outputs.shards || fromJSON(inputs.selection || '{}').shards) }}"}},
                          "A failing shard never cancels the others: each runs classes no other shard runs")
         self.assertTrue(test["name"].startswith("Test${{ inputs.test-shards > 1 && "), "One shard keeps the job name callers know")
         self.assertEqual(document["jobs"]["detect"]["outputs"]["shards"], "${{ steps.shards.outputs.shards }}")
@@ -129,11 +129,27 @@ class WorkflowContract(unittest.TestCase):
             if uses and not uses.startswith(("Cratis/", "./")):
                 self.assertRegex(uses, PINNED, f"{name}: {uses}")
 
+    def test_a_caller_can_detect_early_and_hand_the_selection_to_the_test_call(self):
+        document = workflow()
+        call = document[True]["workflow_call"]
+        self.assertEqual(call["inputs"]["detect-only"]["default"], False)
+        self.assertEqual(call["inputs"]["selection"]["default"], "")
+        self.assertEqual(set(call["outputs"]), {"mode", "run-tests", "base-sha", "merge-projects", "shards"})
+        # A supplied selection replaces detection; a failed detection must never read as "nothing to run".
+        self.assertEqual(document["jobs"]["detect"]["if"], "inputs.selection == ''")
+        for name in ("test", "merge"):
+            self.assertIn("needs.detect.result != 'failure'", document["jobs"][name]["if"])
+            self.assertIn("!inputs.detect-only", document["jobs"][name]["if"])
+        check = document["jobs"]["affected-tests"]["steps"][0]
+        self.assertIn("selection input carries no mode", check["run"])
+        self.assertIn("-detect", document["concurrency"]["group"])
+
     def test_one_aggregator_always_runs_and_waits_for_every_other_job(self):
         document = workflow()
-        aggregators = [job for job in document["jobs"].values() if job.get("if") == "always()"]
+        always = "always() && !inputs.detect-only"
+        aggregators = [job for job in document["jobs"].values() if job.get("if") == always]
         self.assertEqual(len(aggregators), 1)
-        others = set(document["jobs"]) - {name for name, job in document["jobs"].items() if job.get("if") == "always()"}
+        others = set(document["jobs"]) - {name for name, job in document["jobs"].items() if job.get("if") == always}
         self.assertEqual(set(aggregators[0]["needs"]), others)
         script = aggregators[0]["steps"][0]["run"]
         self.assertIn("needs.*.result", aggregators[0]["steps"][0]["env"]["RESULTS"])
@@ -210,8 +226,10 @@ class WorkflowContract(unittest.TestCase):
 
     def test_maps_are_only_written_from_the_merge_job(self):
         document = workflow()
-        self.assertEqual(document["jobs"]["merge"]["if"], "needs.detect.outputs.mode == 'merge'")
-        self.assertEqual(document["jobs"]["test"]["if"], "needs.detect.outputs.run-tests == 'true' && needs.detect.outputs.mode != 'merge'")
+        self.assertIn("== 'merge'", document["jobs"]["merge"]["if"])
+        self.assertIn("== 'true'", document["jobs"]["test"]["if"])
+        self.assertIn("!= 'merge'", document["jobs"]["test"]["if"])
+        self.assertIn("!inputs.detect-only", document["jobs"]["test"]["if"])
 
 
 class ActionContract(unittest.TestCase):
